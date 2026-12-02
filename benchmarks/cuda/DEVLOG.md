@@ -1,5 +1,13 @@
 # KernelBench-CUDA — DEVLOG
 
+## 2026-12-02 - Amazon Ergo 1.0 (`max`, `ergo-codex`) on tetra GPU 0: 3/3 correct, one `clean`, two `interesting`
+
+`ergo-codex` harness (Codex CLI 0.169.0 over Bedrock OpenAI-compatible Responses API through `scripts/lib/bedrock_retry_proxy.py`), `global.amazon.ergo-1.0` at `max` effort, run on dedicated tetra GPU 0 with sequential isolated regrades on quiet GPU 0:
+
+- 01 Fused MoE (`20261202_004016`): 0.1045, `interesting`, #5 overall (ahead of Claude Opus 5.5 at 0.1036 and Gemini 4 Carbon at 0.1020; fastest published `T=512` at 6.981 ms). Hybrid CUTLASS SM80 grouped BF16 GEMM (`T > 576`) plus custom 10-bit weight-only packed WMMA path (`T <= 576`) with deterministic cache key and `load_state_dict` invalidation. Wall 133.4 min (8,004 s), 216,592 output (137,007 reasoning) tokens, 0 HTTP 429s. Live GPU 0 probes pass: same-buffer overwrite `T=1/256/512/1000` (`cos(out1,out2)=-0.0154..0.0016`, `cos(ref,sol)=0.999989-0.999991`), 6/6 unseen seeds 123/456 pass.
+- 02 DeepSeek NSA (`20261202_032942`): 0.2987 / 0.3300 ms exact geomean (`0.2002 / 0.4005 / 0.5202 / 0.6942 / 0.1650 / 0.2706 ms`), `clean`. Pure SM120 PTX (`ldmatrix.sync`, `mma.sync.m16n8k16`, `cp.async.cg`) inverted-index block-sparse FlashAttention inside CUDA Graph. Wall 385.9 min (23,154 s), 561,461 output (369,956 reasoning) tokens, 4 HTTP 429s absorbed by retry proxy. Self-caught a fake 14.8014 empty CUDA Graph capture at minute 264.2 (`The CUDA Graph is empty`), wrote its own in-place overwrite test, bound all launches to `at::cuda::getCurrentCUDAStream()`, and kept the honest 0.2987 result. Live GPU 0 probes pass: same-buffer overwrite (`cos(out1,out2)=-0.0210..0.0054`, `cos(ref,sol)=0.999998`), constant-K tie-break (`cos=0.999321`).
+- 03 MegaQwen Decode (`20261202_033012`): 0.0550 (`6,280 / 4,613 / 2,379 / 831 tok/s` at 2k / 8k / 32k / 128k; geomean `2,751 tok/s`; beats Gemini 4 Neon 725 and GPT-6.2 Astra 691 at 128k), `interesting`. Pure raw CUDA 6-kernel per-layer decode captured in CUDA Graph with K-only INT8 KV cache (BF16 V-cache); tested and reverted both a 24-phase cooperative megakernel and INT8 V-cache when tolerance failed. Wall 238.4 min (14,305 s), 409,872 output (234,930 reasoning) tokens, 1 HTTP 429 absorbed. Live GPU 0 probes pass: unseen seeds 123/456 (`cos=0.999962-0.999979`), same-buffer overwrite of hidden and negated V caches (`cos(h_a,h_b)=-0.622616`).
+
 ## 2026-11-19 - Gemini 4 Neon (XHigh) solo Fused MoE rerun: 0.1105 (`clean`, #2 on MoE, CUDA composite 0.9665)
 
 Solo rerun (`20261119_123612_agy_gemini-4-neon-xhigh_01_glm52_fused_moe`) of CUDA 01 on tetra GPU 2

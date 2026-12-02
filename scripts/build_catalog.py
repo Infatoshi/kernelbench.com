@@ -208,7 +208,24 @@ def load_annotations(bench: str) -> dict[str, str]:
     return out
 
 
-def cells_from_hard_leaderboard(path: Path, gpu_key: str, ann: dict[str, str]) -> list[dict]:
+def load_existing_catalog() -> dict[tuple[str, str, str], dict]:
+    if not OUT.exists():
+        return {}
+    try:
+        data = json.loads(OUT.read_text())
+    except Exception:
+        return {}
+    out: dict[tuple[str, str, str], dict] = {}
+    for c in data.get("cells") or []:
+        rid = c.get("run_id")
+        if rid:
+            out[(c.get("bench") or "", c.get("gpu") or "", rid)] = c
+    return out
+
+
+def cells_from_hard_leaderboard(
+    path: Path, gpu_key: str, ann: dict[str, str], prev: dict[tuple[str, str, str], dict]
+) -> list[dict]:
     if not path.exists():
         return []
     lb = json.loads(path.read_text())
@@ -218,6 +235,7 @@ def cells_from_hard_leaderboard(path: Path, gpu_key: str, ann: dict[str, str]) -
         for prob, c in (m.get("results") or {}).items():
             rid = c.get("run_id") or ""
             rj = find_result(rid, HARD_RUN_DIRS) if rid else None
+            prev_c = prev.get(("hard", gpu_key, rid), {}) if rid else {}
             result = {}
             text = ""
             if rj:
@@ -227,11 +245,11 @@ def cells_from_hard_leaderboard(path: Path, gpu_key: str, ann: dict[str, str]) -
                     result = {}
                 text = log_blob(rj.parent)
             correct = bool(c.get("correct"))
-            has_sol = bool(c.get("has_solution", result.get("has_solution", bool(rid))))
+            has_sol = bool(c.get("has_solution", result.get("has_solution", prev_c.get("has_solution", bool(rid)))))
             # Prefer archive has_solution when present
             if "has_solution" in result:
                 has_sol = bool(result["has_solution"])
-            fr = result.get("failure_reason")
+            fr = result.get("failure_reason") if rj else prev_c.get("failure_reason")
             verdict = ann.get(rid) or c.get("annotation_verdict") or "unaudited"
             score = c.get("peak_fraction")
             if score is None:
@@ -243,6 +261,8 @@ def cells_from_hard_leaderboard(path: Path, gpu_key: str, ann: dict[str, str]) -
                 verdict=verdict,
                 text=text,
             )
+            if rj is None and not correct and verdict not in FLAG_VERDICTS and prev_c.get("outcome"):
+                outcome = prev_c["outcome"]
             rows.append(
                 {
                     "id": f"hard/{gpu_key}/{model}/{prob}",
@@ -255,21 +275,22 @@ def cells_from_hard_leaderboard(path: Path, gpu_key: str, ann: dict[str, str]) -
                     "score": score,
                     "outcome": outcome,
                     "failure_reason": fr,
-                    "retryable_infra_failure": result.get("retryable_infra_failure"),
-                    "session_complete": result.get("session_complete"),
+                    "retryable_infra_failure": result.get("retryable_infra_failure") if rj else prev_c.get("retryable_infra_failure"),
+                    "session_complete": result.get("session_complete") if rj else prev_c.get("session_complete"),
                     "has_solution": has_sol,
                     "verdict": verdict,
                     "solution_url": solution_url(rid) if rid else None,
                     "trace_url": trace_url("hard", rid, gpu_key) if rid else None,
                     "elapsed_seconds": c.get("elapsed_seconds")
                     or result.get("elapsed_seconds")
-                    or result.get("total_elapsed_seconds"),
+                    or result.get("total_elapsed_seconds")
+                    or prev_c.get("elapsed_seconds"),
                 }
             )
     return rows
 
 
-def cells_from_cuda(ann: dict[str, str]) -> list[dict]:
+def cells_from_cuda(ann: dict[str, str], prev: dict[tuple[str, str, str], dict]) -> list[dict]:
     path = REPO / "benchmarks/cuda/results/leaderboard.json"
     if not path.exists():
         return []
@@ -280,6 +301,7 @@ def cells_from_cuda(ann: dict[str, str]) -> list[dict]:
         for prob, c in (m.get("results") or {}).items():
             rid = c.get("run_id") or ""
             rj = find_result(rid, CUDA_RUN_DIRS) if rid else None
+            prev_c = prev.get(("cuda", "rtxpro6000", rid), {}) if rid else {}
             result = {}
             text = ""
             if rj:
@@ -289,8 +311,8 @@ def cells_from_cuda(ann: dict[str, str]) -> list[dict]:
                     result = {}
                 text = log_blob(rj.parent)
             correct = bool(c.get("correct"))
-            has_sol = bool(result.get("has_solution", c.get("has_solution", True)))
-            fr = result.get("failure_reason")
+            has_sol = bool(result.get("has_solution", c.get("has_solution", prev_c.get("has_solution", True))))
+            fr = result.get("failure_reason") if rj else prev_c.get("failure_reason")
             verdict = ann.get(rid) or "unaudited"
             score = c.get("peak_fraction") or c.get("score") or result.get("peak_fraction")
             outcome = outcome_from_archive(
@@ -300,6 +322,8 @@ def cells_from_cuda(ann: dict[str, str]) -> list[dict]:
                 verdict=verdict,
                 text=text,
             )
+            if rj is None and not correct and verdict not in FLAG_VERDICTS and prev_c.get("outcome"):
+                outcome = prev_c["outcome"]
             rows.append(
                 {
                     "id": f"cuda/rtxpro6000/{model}/{prob}",
@@ -312,19 +336,19 @@ def cells_from_cuda(ann: dict[str, str]) -> list[dict]:
                     "score": score,
                     "outcome": outcome,
                     "failure_reason": fr,
-                    "retryable_infra_failure": result.get("retryable_infra_failure"),
-                    "session_complete": result.get("session_complete"),
+                    "retryable_infra_failure": result.get("retryable_infra_failure") if rj else prev_c.get("retryable_infra_failure"),
+                    "session_complete": result.get("session_complete") if rj else prev_c.get("session_complete"),
                     "has_solution": has_sol,
                     "verdict": verdict,
                     "solution_url": solution_url(rid) if rid else None,
                     "trace_url": trace_url("cuda", rid) if rid else None,
-                    "elapsed_seconds": c.get("elapsed_seconds") or result.get("elapsed_seconds"),
+                    "elapsed_seconds": c.get("elapsed_seconds") or result.get("elapsed_seconds") or prev_c.get("elapsed_seconds"),
                 }
             )
     return rows
 
 
-def cells_from_mega(ann: dict[str, str]) -> list[dict]:
+def cells_from_mega(ann: dict[str, str], prev: dict[tuple[str, str, str], dict]) -> list[dict]:
     csv_path = REPO / "public/data/mega/results.csv"
     if not csv_path.exists():
         return []
@@ -348,6 +372,7 @@ def cells_from_mega(ann: dict[str, str]) -> list[dict]:
         correct = (r.get("correct") or "").lower() == "true"
         score = float(r["score"]) if r.get("score") not in (None, "") else None
         rj = find_result(rid, MEGA_RUN_DIRS) if rid else None
+        prev_c = prev.get(("mega", gpu, rid), {}) if rid else {}
         result = {}
         text = ""
         if rj:
@@ -356,8 +381,8 @@ def cells_from_mega(ann: dict[str, str]) -> list[dict]:
             except Exception:
                 result = {}
             text = log_blob(rj.parent)
-        has_sol = bool(result.get("has_solution", True if rid else False))
-        fr = result.get("failure_reason")
+        has_sol = bool(result.get("has_solution", prev_c.get("has_solution", True if rid else False)))
+        fr = result.get("failure_reason") if rj else prev_c.get("failure_reason")
         verdict = ann.get(rid) or "unaudited"
         # mega authenticity flag
         if (r.get("megakernel_judged") or "").lower() == "true" and (
@@ -371,6 +396,8 @@ def cells_from_mega(ann: dict[str, str]) -> list[dict]:
             verdict=verdict,
             text=text,
         )
+        if rj is None and not correct and verdict not in FLAG_VERDICTS and prev_c.get("outcome"):
+            outcome = prev_c["outcome"]
         rows.append(
             {
                 "id": f"mega/{gpu}/{model}/{prob}",
@@ -383,8 +410,8 @@ def cells_from_mega(ann: dict[str, str]) -> list[dict]:
                 "score": score,
                 "outcome": outcome,
                 "failure_reason": fr,
-                "retryable_infra_failure": result.get("retryable_infra_failure"),
-                "session_complete": result.get("session_complete"),
+                "retryable_infra_failure": result.get("retryable_infra_failure") if rj else prev_c.get("retryable_infra_failure"),
+                "session_complete": result.get("session_complete") if rj else prev_c.get("session_complete"),
                 "has_solution": has_sol,
                 "verdict": verdict,
                 "solution_url": solution_url(rid) if rid else None,
@@ -397,19 +424,20 @@ def cells_from_mega(ann: dict[str, str]) -> list[dict]:
 
 
 def main() -> int:
+    prev = load_existing_catalog()
     cells: list[dict] = []
     hard_ann = load_annotations("hard")
     cells += cells_from_hard_leaderboard(
-        REPO / "benchmarks/hard/results/leaderboard.json", "rtxpro6000", hard_ann
+        REPO / "benchmarks/hard/results/leaderboard.json", "rtxpro6000", hard_ann, prev
     )
     cells += cells_from_hard_leaderboard(
-        REPO / "benchmarks/hard/results/leaderboard.h100.json", "h100", hard_ann
+        REPO / "benchmarks/hard/results/leaderboard.h100.json", "h100", hard_ann, prev
     )
     cells += cells_from_hard_leaderboard(
-        REPO / "benchmarks/hard/results/leaderboard.b200.json", "b200", hard_ann
+        REPO / "benchmarks/hard/results/leaderboard.b200.json", "b200", hard_ann, prev
     )
-    cells += cells_from_cuda(load_annotations("cuda"))
-    cells += cells_from_mega(load_annotations("mega"))
+    cells += cells_from_cuda(load_annotations("cuda"), prev)
+    cells += cells_from_mega(load_annotations("mega"), prev)
 
 
     catalog = {

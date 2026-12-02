@@ -131,6 +131,7 @@ MODEL_NAMES = {
     "mimo-v2.5-pro": "MiMo V2.5 Pro",
     "minimax-m2.7": "MiniMax M2.7",
     "nemotron-3-ultra-550b-a55b": "Nemotron 3 Ultra",
+    "global.amazon.ergo-1.0": "Amazon Ergo 1.0",
 }
 
 LAB_BY_PREFIX = [
@@ -152,6 +153,8 @@ LAB_BY_PREFIX = [
     ("mimo", "Xiaomi"),
     ("muse", "Meta"),
     ("nemotron", "NVIDIA"),
+    ("global.amazon.ergo", "Amazon"),
+    ("amazon.ergo", "Amazon"),
     ("fugu", "Sakana AI"),
 ]
 

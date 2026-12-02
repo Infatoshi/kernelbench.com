@@ -240,6 +240,7 @@ export const LAB_BRANDS: Record<string, Brand> = {
   Cursor: { color: "#c9c9c9", logo: "/logos/labs/cursor.svg" },
   Xiaomi: { color: "#ff7a1a", logo: "/logos/labs/xiaomi.svg" },
   Meta: { color: "#0082fb", logo: "/logos/labs/meta.svg" },
+  Amazon: { color: "#ff9900", logo: "/logos/labs/amazon.svg" },
   "Sakana AI": { color: "#f472b6", logo: null },
   OpenRouter: { color: "#9aa4b2", logo: null },
 }

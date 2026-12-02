@@ -1005,6 +1005,126 @@ EOF
     printf '%s\n' "$home_dir"
 }
 
+prepare_ergo_codex_home() {
+    local home_dir="$RUN_DIR/agent_home"
+    local trust_path="$1"
+    local base_url_override="${2:-}"
+    local region="${AWS_REGION:-us-west-2}"
+    local base_url="${base_url_override:-https://bedrock-runtime.${region}.amazonaws.com/openai/v1}"
+    local catalog_path="$home_dir/.codex/ergo-model-catalog.json"
+    mkdir -p "$home_dir/.codex"
+    cat > "$catalog_path" <<'EOF'
+{
+  "models": [
+    {
+      "slug": "global.amazon.ergo-1.0",
+      "display_name": "Amazon Ergo 1.0",
+      "description": "Amazon Ergo 1.0 (1.1T / 55B active MoE, 1M ctx) on Amazon Bedrock Responses API.",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {"effort": "low", "description": "Lighter reasoning"},
+        {"effort": "medium", "description": "Balanced reasoning"},
+        {"effort": "high", "description": "Deeper reasoning"},
+        {"effort": "xhigh", "description": "Extended reasoning"},
+        {"effort": "max", "description": "Maximum reasoning"}
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 1,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_instructions": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": null,
+      "web_search_tool_type": "text",
+      "truncation_policy": {"mode": "tokens", "limit": 10000},
+      "supports_parallel_tool_calls": true,
+      "supports_image_detail_original": false,
+      "context_window": 1048568,
+      "max_context_window": 1048568,
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": ["text"],
+      "supports_search_tool": false,
+      "base_instructions": "You are Codex (running on Amazon Ergo 1.0 via Amazon Bedrock), a software engineering and CUDA kernel optimization agent. Use tools to inspect, write, check, benchmark, and profile kernels in the workspace.\n",
+      "model_messages": {
+        "instructions_template": "You are Codex (running on Amazon Ergo 1.0 via Amazon Bedrock), a software engineering and CUDA kernel optimization agent. Use tools to inspect, write, check, benchmark, and profile kernels in the workspace.\n",
+        "instructions_variables": {},
+        "approvals": null
+      }
+    },
+    {
+      "slug": "us.amazon.ergo-1.0",
+      "display_name": "Amazon Ergo 1.0 (US)",
+      "description": "Amazon Ergo 1.0 US Geo CRIS on Amazon Bedrock Responses API.",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {"effort": "low", "description": "Lighter reasoning"},
+        {"effort": "medium", "description": "Balanced reasoning"},
+        {"effort": "high", "description": "Deeper reasoning"},
+        {"effort": "xhigh", "description": "Extended reasoning"},
+        {"effort": "max", "description": "Maximum reasoning"}
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 2,
+      "include_skills_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "include_apps_instructions": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": null,
+      "web_search_tool_type": "text",
+      "truncation_policy": {"mode": "tokens", "limit": 10000},
+      "supports_parallel_tool_calls": true,
+      "supports_image_detail_original": false,
+      "context_window": 1048568,
+      "max_context_window": 1048568,
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": ["text"],
+      "supports_search_tool": false,
+      "base_instructions": "You are Codex (running on Amazon Ergo 1.0 via Amazon Bedrock), a software engineering and CUDA kernel optimization agent. Use tools to inspect, write, check, benchmark, and profile kernels in the workspace.\n",
+      "model_messages": {
+        "instructions_template": "You are Codex (running on Amazon Ergo 1.0 via Amazon Bedrock), a software engineering and CUDA kernel optimization agent. Use tools to inspect, write, check, benchmark, and profile kernels in the workspace.\n",
+        "instructions_variables": {},
+        "approvals": null
+      }
+    }
+  ]
+}
+EOF
+    local cfg_catalog_path="$catalog_path"
+    if [ "$trust_path" = "/workspace/problems" ]; then
+        cfg_catalog_path="/home/agent/.codex/ergo-model-catalog.json"
+    fi
+    cat > "$home_dir/.codex/config.toml" <<EOF
+model = "global.amazon.ergo-1.0"
+model_provider = "bedrock-runtime"
+model_reasoning_effort = "high"
+model_context_window = 1048568
+model_catalog_json = "${cfg_catalog_path}"
+web_search = "disabled"
+
+[model_providers.bedrock-runtime]
+name = "Amazon Bedrock"
+base_url = "${base_url}"
+env_key = "AWS_BEARER_TOKEN_BEDROCK"
+wire_api = "responses"
+requires_openai_auth = false
+request_max_retries = 40
+stream_max_retries = 40
+stream_idle_timeout_ms = 300000
+
+[projects."${trust_path}"]
+trust_level = "trusted"
+EOF
+    printf '%s\n' "$home_dir"
+}
+
 prepare_opencode_container_home() {
     local home_dir="$RUN_DIR/agent_home"
     mkdir -p "$home_dir"
@@ -1200,6 +1320,66 @@ run_codex_container() {
         "$PROMPT"
     )
     run_docker_locked_timeout codex-container "$BUDGET_SECONDS" "$cidfile" "${docker_args[@]}"
+}
+
+run_ergo_codex_container() {
+    local effort="$1"
+    local ergo_model="${2:-global.amazon.ergo-1.0}"
+    local agent_home
+    agent_home="$(prepare_ergo_codex_home "/workspace/problems")"
+    local cidfile="$RUN_DIR/codex_container.cid"
+    check_container_basics || return $?
+    if [ ! -x "$KBH_AGENT_CONTAINER_CODEX_NODE/bin/codex" ]; then
+        echo "Codex binary missing for container mode: $KBH_AGENT_CONTAINER_CODEX_NODE/bin/codex" >&2
+        return 127
+    fi
+    local -a effort_arg=()
+    if [ -n "$effort" ]; then
+        effort_arg=(-c "model_reasoning_effort=\"$effort\"")
+    fi
+    local -a docker_args=(
+        run --rm
+        --cidfile "$cidfile"
+        --gpus "${KBH_CONTAINER_GPUS:-all}"
+        --network "$KBH_AGENT_CONTAINER_NETWORK"
+        --cap-add CAP_PERFMON
+        --security-opt no-new-privileges
+        --shm-size 2g
+        --user "$(id -u):$(id -g)"
+        -e HOME=/home/agent
+        -e USER=agent
+        -e NVIDIA_DRIVER_CAPABILITIES=compute,utility
+        -e BASH_ENV=
+        -e ENV=
+        -e AWS_BEARER_TOKEN_BEDROCK
+        -e "AWS_REGION=${AWS_REGION:-us-west-2}"
+        -e CUDA_HOME=/usr/local/cuda-host
+        -e UV_CACHE_DIR=/uv-cache
+        -e UV_PYTHON_INSTALL_DIR=/uv-cache/python
+        -e RUN_DIR=/kbh
+        -e KBH_GPU_LOCK=/kbh/lock/gpu.lock
+        -e KBH_GPU_LOCK_LOG=/home/agent/gpu_lock_container.log
+        -e PATH=/kbh/bin:/usr/local/cuda-host/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin
+        -v "$WORKSPACE_ROOT:/workspace:rw"
+        -v "$agent_home:/home/agent:rw"
+        -v "$KBH_AGENT_CONTAINER_CUDA_HOME:/usr/local/cuda-host:ro"
+        -v "$KBH_AGENT_CONTAINER_CODEX_NODE:/opt/node:ro"
+        -v "$REAL_UV:/usr/local/bin/uv:ro"
+        -v "$KBH_AGENT_CONTAINER_UV_CACHE:/uv-cache:rw"
+        -v "$CONTAINER_LOCK_BIN:/kbh/bin:ro"
+        -v "$KBH_GPU_LOCK_DIR:/kbh/lock:rw"
+        -w "/workspace/problems/$PROBLEM_NAME"
+        "$KBH_AGENT_CONTAINER_IMAGE"
+        /opt/node/bin/codex
+        exec
+        -m "$ergo_model"
+        "${effort_arg[@]}"
+        --dangerously-bypass-approvals-and-sandbox
+        --skip-git-repo-check
+        -C "/workspace/problems/$PROBLEM_NAME"
+        "$PROMPT"
+    )
+    run_docker_locked_timeout ergo-codex-container "$BUDGET_SECONDS" "$cidfile" "${docker_args[@]}"
 }
 
 run_opencode_container() {
@@ -2655,6 +2835,79 @@ case "$HARNESS" in
         fi
         ;;
 
+    ergo-codex)
+        if [ -z "${AWS_BEARER_TOKEN_BEDROCK:-}" ]; then
+            echo "STOP: needs \$AWS_BEARER_TOKEN_BEDROCK in ~/.env_vars" >&2
+            exit 2
+        fi
+        ERGO_MODEL="$MODEL"
+        case "$ERGO_MODEL" in
+            ""|ergo|ergo-1.0|amazon.ergo-1.0) ERGO_MODEL="global.amazon.ergo-1.0" ;;
+        esac
+        EFFORT_ARG=()
+        if [ -n "$REASONING_EFFORT" ]; then
+            EFFORT_ARG=(-c "model_reasoning_effort=\"$REASONING_EFFORT\"")
+        fi
+        if [ "$KBH_AGENT_CONTAINER" = "1" ]; then
+            run_ergo_codex_container "$REASONING_EFFORT" "$ERGO_MODEL" \
+                > "$LOG_FILE" 2> "$STDERR_FILE" || HARNESS_EXIT=$?
+        else
+            ERGO_REGION="${AWS_REGION:-us-west-2}"
+            BEDROCK_PROXY_LOG="$RUN_DIR/bedrock_proxy.log"
+            BEDROCK_PROXY_PID=""
+            BEDROCK_PROXY_BASE_URL=""
+            KBH_GPU_LOCK_HELD=1 /usr/bin/python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bedrock_retry_proxy.py" \
+                --host 127.0.0.1 --port 0 \
+                --upstream "https://bedrock-runtime.${ERGO_REGION}.amazonaws.com" \
+                > "$BEDROCK_PROXY_LOG" 2>&1 &
+            BEDROCK_PROXY_PID=$!
+            for _ in $(seq 1 100); do
+                if ! kill -0 "$BEDROCK_PROXY_PID" 2>/dev/null; then
+                    echo "WARN: bedrock retry proxy exited early; falling back to direct Bedrock" >&2
+                    BEDROCK_PROXY_PID=""
+                    break
+                fi
+                BEDROCK_PROXY_BASE_URL="$(grep -oE 'http://127\.0\.0\.1:[0-9]+' "$BEDROCK_PROXY_LOG" | head -1 || true)"
+                if [ -n "$BEDROCK_PROXY_BASE_URL" ]; then
+                    break
+                fi
+                sleep 0.05
+            done
+            ERGO_BASE_URL=""
+            if [ -n "$BEDROCK_PROXY_BASE_URL" ]; then
+                ERGO_BASE_URL="${BEDROCK_PROXY_BASE_URL}/openai/v1"
+                echo "ergo-codex retry proxy: $ERGO_BASE_URL (pid $BEDROCK_PROXY_PID)"
+            fi
+            ERGO_HOME="$(prepare_ergo_codex_home "$PROBLEM_DIR" "$ERGO_BASE_URL")"
+            ( export CODEX_HOME="$ERGO_HOME/.codex" AWS_REGION="$ERGO_REGION" && \
+                "${KBH_SBX[@]}" timeout "$BUDGET_SECONDS" codex exec \
+                -m "$ERGO_MODEL" \
+                "${EFFORT_ARG[@]}" \
+                --dangerously-bypass-approvals-and-sandbox \
+                --skip-git-repo-check \
+                -C "$PROBLEM_DIR" \
+                "$PROMPT" ) \
+                </dev/null > "$LOG_FILE" 2> "$STDERR_FILE" || HARNESS_EXIT=$?
+            if [ -n "$BEDROCK_PROXY_PID" ]; then
+                kill "$BEDROCK_PROXY_PID" 2>/dev/null || true
+                wait "$BEDROCK_PROXY_PID" 2>/dev/null || true
+            fi
+        fi
+        CODEX_SID=$(grep -h -oP 'session id: \K[0-9a-f-]+' "$STDERR_FILE" "$LOG_FILE" 2>/dev/null | head -1)
+        if [ -n "$CODEX_SID" ]; then
+            CODEX_SEARCH_ROOT="$RUN_DIR/agent_home/.codex/sessions"
+            CODEX_SESS=$(find "$CODEX_SEARCH_ROOT" -name "*${CODEX_SID}*.jsonl" 2>/dev/null | head -1)
+            if [ -n "$CODEX_SESS" ]; then
+                cp "$CODEX_SESS" "$RUN_DIR/codex_session.jsonl"
+                echo "archived codex session: $CODEX_SESS -> $RUN_DIR/codex_session.jsonl"
+            else
+                echo "WARN: ergo-codex session_id $CODEX_SID found in stderr but no matching JSONL on disk"
+            fi
+        else
+            echo "WARN: could not parse ergo-codex session_id from stderr"
+        fi
+        ;;
+
     kimi)
         # Kimi Code CLI (kimi-code 2.x). -p is prompt mode, which forces the never-ask
         # `auto` permission mode itself (it rejects --auto). No cwd flag, so cd into
@@ -2953,7 +3206,7 @@ ELAPSED=$((HARNESS_END_TIME - START_TIME))
 # partial runs from scoring.
 
 CHECK_FILE="$LOG_FILE"
-if [ "$HARNESS" = "codex" ] && [ -f "$RUN_DIR/codex_session.jsonl" ]; then
+if [[ "$HARNESS" == "codex" || "$HARNESS" == "ergo-codex" ]] && [ -f "$RUN_DIR/codex_session.jsonl" ]; then
     CHECK_FILE="$RUN_DIR/codex_session.jsonl"
 fi
 
@@ -2979,8 +3232,10 @@ case "$HARNESS" in
             SESSION_COMPLETE=false
         fi
         ;;
-    codex)
+    codex|ergo-codex)
         if ! grep -q '"type":"task_complete"' "$CHECK_FILE" 2>/dev/null; then
+            SESSION_COMPLETE=false
+        elif [ "$HARNESS_EXIT" -ne 0 ] && grep '"type":"task_complete"' "$CHECK_FILE" 2>/dev/null | tail -1 | grep -q '"error":{'; then
             SESSION_COMPLETE=false
         fi
         ;;

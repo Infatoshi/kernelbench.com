@@ -119,6 +119,7 @@ export const MODEL_NAMES: Record<string, string> = {
   "qwen/qwen3.8-max": "Qwen 3.8 Max",
   "qwen4-max": "Qwen 4 Max",
   "qwen/qwen4-max": "Qwen 4 Max",
+  "global.amazon.ergo-1.0": "Amazon Ergo 1.0",
 }
 
 function displayName(modelId: string): string {
@@ -139,6 +140,7 @@ const LIVE_MODEL_IDS = new Set([
   "gemini-4-carbon-high",
   "gemini-4-neon-xhigh",
   "glm-5.3",
+  "global.amazon.ergo-1.0",
   "gpt-6-astra-pro",
   "openai/gpt-6-astra-pro",
   "gpt-6.2-astra",
@@ -325,6 +327,7 @@ const SHORT_NAMES: Record<string, string> = {
   "qwen/qwen3.8-max": "Qwen 3.8",
   "qwen4-max": "Qwen 4",
   "qwen/qwen4-max": "Qwen 4",
+  "global.amazon.ergo-1.0": "Ergo 1.0",
 }
 
 function shortName(modelId: string): string {

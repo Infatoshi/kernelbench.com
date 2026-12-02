@@ -6,6 +6,10 @@ benchmark. Per-benchmark journals live in `benchmarks/<bench>/DEVLOG.md`;
 
 ---
 
+## 2026-12-02 - Amazon Ergo 1.0 (`ergo-codex` harness + Bedrock retry proxy) and thin-checkout publish preservation
+
+Added the `ergo-codex` harness branch (`global.amazon.ergo-1.0` via Bedrock OpenAI-compatible Responses endpoint at `max` reasoning effort) backed by `scripts/lib/bedrock_retry_proxy.py` (localhost stdlib HTTP/1.1 streaming proxy on `127.0.0.1:0` that absorbs Bedrock HTTP 429/5xx with exponential backoff up to 60 retries so Codex CLI 0.169.0 never aborts mid-run; launched via `KBH_GPU_LOCK_HELD=1 /usr/bin/python3` to avoid the `gpu-lock-exec` python shim). Also fixed `grep -h` for `codex_session.jsonl` archiving in `benchmarks/mega/scripts/run_hard.sh` and errored `task_complete` handling for `session_complete` in both runners. Updated `build_v2_leaderboard.py`, `build_mega_leaderboard.py`, and `scripts/build_catalog.py` to preserve historical published rows whose archives are absent on a thin Mac checkout, and published Amazon Ergo 1.0 across Mega (18.4723x, `clean`) and CUDA (3/3: Fused MoE 0.1045 `interesting`, DeepSeek NSA 0.2987 / 0.3300 ms `clean`, MegaQwen 0.0550 `interesting`).
+
 ## 2026-11-23 - Retire Grok 4.7 and lower models from live homepage and charts
 
 Moved the 15 models at or below Grok 4.7 on the canonical Mega RTX PRO 6000 board (`grok-4.7`, `gpt-6.1-sol`, `gpt-5.6-sol`, `gpt-6-luna`, `gemini-3.8-flash-high`, `muse-spark-1.3`, `gpt-6-sol`, `claude-haiku-5-5`, `deepseek-v4-flash-0731`, `deepseek-v4.1-flash-1017`, `gemini-4-argon-high`, `grok-4.6`, `k3.1-pro`, `ox-alpha`, `qwen3.8-max`) from `LIVE_MODEL_SLUGS` to `RETIRED_MODEL_SLUGS` in `app/_lib/models.server.ts` and dropped their ids from `LIVE_MODEL_IDS` in `app/_lib/charts.ts`. Historical `/models/[slug]` and `/runs/[gpu]/[rid]` pages stay intact.

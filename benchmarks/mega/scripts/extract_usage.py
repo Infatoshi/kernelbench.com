@@ -263,7 +263,7 @@ def _empty() -> dict:
 
 
 def extract(run_dir: Path, harness: str) -> dict:
-    if harness == "codex":
+    if harness in ("codex", "ergo-codex"):
         events = _read_jsonl(run_dir / "codex_session.jsonl")
         if not events:
             events = _read_jsonl(run_dir / "transcript.jsonl")

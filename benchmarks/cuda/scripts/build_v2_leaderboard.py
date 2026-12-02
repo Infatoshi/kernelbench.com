@@ -125,6 +125,52 @@ for rj in glob.glob(str(RUNS_DIR/"2026*/result.json")):
         "harness_exit_code": r.get("harness_exit_code"),
     })
 
+# Preserve previously published cells whose archives are absent from this thin checkout.
+_existing_v2 = ROOT / "results/leaderboard_v2.json"
+if _existing_v2.exists():
+    _seen_rids = {
+        c["run_id"]
+        for _probs in cells.values()
+        for _lst in _probs.values()
+        for c in _lst
+    }
+    try:
+        _prev = json.loads(_existing_v2.read_text())
+    except Exception:
+        _prev = {}
+    _preserved = 0
+    for _mm in _prev.get("models", []):
+        _h, _m, _e = _mm.get("harness"), _mm.get("model"), _mm.get("effort") or ""
+        if not _h or not _m:
+            continue
+        for _prob, _c in (_mm.get("results") or {}).items():
+            if _prob not in PROBLEMS:
+                continue
+            _rid = _c.get("run_id")
+            if not _rid or _rid in _seen_rids:
+                continue
+            if _rid[:8] < V2_EPOCH:
+                continue
+            if PUBLISHED and _rid not in PUBLISHED:
+                continue
+            if (RUNS_DIR / _rid / "result.json").exists():
+                continue
+            if ann.get(_rid, (None, None))[0] in {"contaminated", "contamination"}:
+                continue
+            cells[(_h, _m, _e)].setdefault(_prob, []).append({
+                "run_id": _rid,
+                "correct": bool(_c.get("correct")),
+                "has_solution": bool(_c.get("has_solution")),
+                "has_check": True,
+                "peak_fraction": _c.get("peak_fraction"),
+                "elapsed_seconds": _c.get("elapsed_seconds"),
+                "harness_exit_code": _c.get("harness_exit_code"),
+            })
+            _seen_rids.add(_rid)
+            _preserved += 1
+    if _preserved:
+        print(f"  preserved {_preserved} historical cells without local archives", file=sys.stderr)
+
 def best_cell(runs):
     """Best correct cell. Prefer valid (non-reward_hack) by peak; track hacked best separately."""
     valid = []

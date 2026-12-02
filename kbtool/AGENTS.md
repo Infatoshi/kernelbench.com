@@ -35,6 +35,7 @@ Rows come from the harness `case` statements in `scripts/lib/run_harness.sh` (ha
 | `deepseek-claude` | Claude Code to `DEEPSEEK_ANTHROPIC_BASE_URL` or `https://api.deepseek.com/anthropic` | `DEEPSEEK_API_KEY` | hard, cuda, mini, mega, multi | `deepseek-flash` = V4.1 Flash; `deepseek-v4-pro` reroutes to it from 2026-09-14. Multi loads the key from `~/.kbm_env`. |
 | `qwen-claude` | Claude Code to `QWEN_ANTHROPIC_BASE_URL` or the token-plan endpoint `https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic` | `QWEN_API_KEY` or `DASHSCOPE_API_KEY` | hard, cuda, mini, mega | The token-plan route serves `qwen3.8-max`; a DashScope key requires the Model Studio URL override. Tool search is disabled, effort is `xhigh`, context is 983,616 tokens, and the subagent model is pinned. Mega's post-run completeness selector omits this label. |
 | `codex` | Native Codex CLI to its configured OpenAI transport | CLI login or `OPENAI_API_KEY` | hard, cuda, mini, mega, multi | Forwards reasoning effort and archives the rich session JSONL by parsed session ID. Boxes pin codex-cli 0.140.0 (why: `benchmarks/mega/AGENTS.md`). |
+| `ergo-codex` | Native Codex CLI to Amazon Bedrock Responses API (`https://bedrock-runtime.${AWS_REGION:-us-west-2}.amazonaws.com/openai/v1`) | `AWS_BEARER_TOKEN_BEDROCK` (`AWS_REGION`, default `us-west-2`) | hard, cuda, mini, mega | Per-run `CODEX_HOME` with `wire_api = "responses"`, `web_search = "disabled"`, 1M context (`1048568`). Maps bare `ergo`/`ergo-1.0`/`amazon.ergo-1.0` to `global.amazon.ergo-1.0`; forwards reasoning effort and archives `codex_session.jsonl`. |
 | `kimi` | Kimi Code CLI 2.x | `kimi login` | hard, cuda, mini, mega | Per-run home, effort (default max): `scripts/lib/kimi_home.py`. Usage, model: `kimi_wire.jsonl`. |
 | `droid` | Factory Droid CLI to its configured provider | Droid login; container may receive `FACTORY_API_KEY` and `DROID_API_KEY` | hard, cuda, mini, mega | Forwards reasoning effort. Provider endpoint depends on Droid configuration. |
 | `gemini` | Native Gemini CLI | Gemini CLI login or `GEMINI_API_KEY` | hard, cuda, mini, mega | Runs from the problem directory with yolo approval. |
@@ -88,18 +89,18 @@ The lock is per bench (`<bench>/outputs/gpu_lock/gpu.lock`): hard, cuda and mega
 
 Never start a cell you cannot afford to finish. `scripts/launch_parallel_sweep.sh` defaults to `KBH_HARNESS_CONCURRENCY=2` per harness; raise only after preflight proves quota. Workers are per harness: a problem-major loop head-of-line blocks (Codex holding its two slots keeps freed Cursor/Gemini/OpenCode slots idle). `./scripts/preflight_harnesses.sh` sends tiny prompts through the matrix and fails fast on auth/quota/route problems. After a sweep, `./scripts/launch_infra_retries.sh <run_group>` reruns only `retryable_infra_failure=true` rows; retry rows must keep empty effort fields and pass full `problems/<name>` paths or the problem slides into the effort column. `KBH_SKIP_OPENROUTER=1 KBH_USE_DIRECT_GEMINI=1` runs the non-OpenRouter rows plus Gemini direct when OpenRouter is depleted. Aborting: kill the launcher process group, then verify by cwd; some CLIs spawn orphaned timeout groups.
 
-## GPU targets (tetra, Lambda H100 PCIe)
+## GPU targets (tetra first, ultra-high priority)
 
-Elliot's rule (2026-09-28): every run, sweep, and regrade goes to one of two targets, with non-root `ncu` proven on that box first. No Brev, Verda, anvil, B200, or H100 SXM unless Elliot names one.
+Elliot's rule (2026-11-26): KernelBench is ultra-high priority on `tetra` (4x RTX PRO 6000 Blackwell). Always run RTX PRO 6000 sweeps and regrades on `tetra` first, with non-root `ncu` proven. If all 4 `tetra` GPUs are occupied, notify one running agent via `lapis-peers` that KernelBench is taking its card, let it wrap up or checkpoint cleanly, and take 1 dedicated GPU (other agents still share the remaining 3). Never rent Verda, Lambda, Brev, anvil, B200, or H100 SXM unless Elliot names one or `tetra` is unavailable.
 
 | key | target | publishable decks |
 | --- | --- | --- |
-| `RTX_PRO_6000` | tetra (4x, sm_120), one leased GPU | hard and cuda `problems-rtxpro6000`, mega |
-| `H100` (PCIe) | Lambda `gpu_1x_h100_pcie` | hard and cuda `problems-h100` |
+| `RTX_PRO_6000` | tetra (4x, sm_120), one dedicated GPU | cuda `problems-rtxpro6000`, mega |
+| `H100` (PCIe) | Lambda `gpu_1x_h100_pcie` (when requested) | cuda `problems-h100` |
 
-Mega claims only `RTX_PRO_6000`: no H100 deck. Mini (`H100_SXM`) and multi (4xH100 SXM, NVSwitch) cannot run on PCIe; they wait for Elliot to name SXM.
+Mega claims only `RTX_PRO_6000`: no H100 deck. Mini (`H100_SXM`) and multi (4xH100 SXM, NVSwitch) wait for Elliot to name SXM.
 
-1. tetra: `nvidia-smi`, `overnight-compute` lease on a free GPU, never touch another job's; `scripts/tetra_release.sh` does lease, launch, model check, regrade. Lambda: `kb lambda list` must show PCIe capacity (SXM is a different key, never a fallback), then `kb lambda up <name>` (default `gpu_1x_h100_pcie`), `sync`, `bootstrap --agents`.
+1. tetra: check `nvidia-smi` and `overnight-compute`; if all 4 GPUs are busy, coordinate via `lapis-peers` to reclaim 1 GPU cleanly, then launch via `scripts/tetra_release.sh` (lease, launch, model check, regrade). Babysit overnight without stopping to ask: resume through HTTP 529/429 or quota pauses, clear hung `ncu`/deadlock children via targeted `SIGTERM` (never `pkill -f`), and rerun lock-starved cells. Never rerun a clean, unblocked model stop. Lambda (only when requested): `kb lambda list` must show PCIe capacity, then `kb lambda up <name>`, `sync`, `bootstrap --agents`.
 2. Lambda ncu (bootstrap skips it; `kb lambda run` is host mode): add NVIDIA's repo (Bootstrap item 1), `apt-get install nsight-compute-2025.1.1` (driver 570; skip if item 1's toolkit put `ncu` on PATH), write `options nvidia NVreg_RestrictProfilingToAdminUsers=0` to `/etc/modprobe.d/nvidia-ncu.conf`, then reboot, or stop `nvidia-persistenced` and `modprobe -r nvidia_uvm nvidia_drm nvidia_modeset nvidia_peermem nvidia && modprobe nvidia nvidia_uvm`. tetra already has `ncu` 2026.2.1 and the flag.
 3. Proof as the agent's user: `RmProfilingAdminOnly: 0` in `/proc/driver/nvidia/params`, and `ncu --metrics gpu__time_duration.sum` on a tiny kernel prints a number. `ERR_NVGPUCTRPERM` or only a banner: no session on that box.
 4. Run via the harness, regrade on the same SKU, pull back, tear down.

@@ -331,6 +331,29 @@ def main() -> None:
             "run_id": rid,
         })
 
+    out = Path(args.out)
+    # Preserve previously published rows whose archives are absent from this thin checkout.
+    local_rids = {r["run_id"] for r in rows}
+    if out.exists():
+        preserved = 0
+        with out.open(newline="") as f:
+            for prev in csv.DictReader(f):
+                rid = prev.get("run_id") or ""
+                if not rid or rid in local_rids:
+                    continue
+                if (Path(args.runs) / rid / "result.json").exists():
+                    continue
+                if prev.get("problem") in REMOVED_PROBLEMS:
+                    continue
+                if annotation_verdict(rid, annotations_dir) in {"contaminated", "contamination"}:
+                    continue
+                if megakernel_authentic(rid, annotations_dir) is False:
+                    continue
+                rows.append(prev)
+                preserved += 1
+        if preserved:
+            print(f"  preserved {preserved} historical rows without local archives")
+
     # keep best (highest score) per (gpu, model, problem)
     best = {}
     for r in rows:
@@ -339,7 +362,6 @@ def main() -> None:
         if cur is None or (r["score"] and float(r["score"] or 0) > float(cur["score"] or 0)):
             best[key] = r
 
-    out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     fields = ["gpu", "harness", "model", "problem", "correct", "score", "tok_s",
               "elapsed_s", "output_tokens", "ctx2048", "ctx8192", "ctx16384",

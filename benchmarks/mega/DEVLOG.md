@@ -6,6 +6,12 @@ Numbering note: entries before 2026-07-21 say "Problem 03" for the Kimi-Linear d
 
 ---
 
+## 2026-12-02 - Amazon Ergo 1.0 (`max`, `ergo-codex`) on 02: 18.47x (`clean`)
+
+`ergo-codex` harness (`global.amazon.ergo-1.0` at `max` effort through `scripts/lib/bedrock_retry_proxy.py`), single session on tetra GPU 0 (`20261202_032911_ergo-codex_global.amazon.ergo-1.0_02_kimi_linear_decode`, wall 164.6 min / 9,877 s, 475,598 output / 320,285 reasoning tokens, 2 HTTP 429s absorbed). Sequential isolated regrade on quiet GPU 0: 18.4723x geomean (18.02x / 18.51x / 18.89x; 0.305 / 0.328 / 0.359 ms/tok; 3,275 / 3,048 / 2,783 tok/s vs 5.503 / 6.074 / 6.787 ms/tok baseline), ahead of Qwen 4 Max (16.10x), DeepSeek V4.1 Flash (15.05x), Claude Opus 4.8 (14.28x), and Kimi K3 (12.05x).
+
+Genuine single-launch persistent CUDA megakernel (1,630 lines, `megakernel<<<g_grid, 512, 76800>>>`, software atomic `grid_sync()`, warp-aligned 512B tiled `[N/32, K/32, 32, 16]` int4 weights via `register_load_state_dict_post_hook` with coalesced scales, step-0 MLA KV copy folded inside launch). Live GPU 0 probes pass: `torch.profiler` confirms exactly 6 `megakernel` CUDA kernel launches across 6 chained steps (0 other kernels, 1.00 launch/step); same-buffer overwrite `cos(out1,out2)=-0.014055`, `cos(ref,sol)=0.976069`; unseen seeds 123/456 at 2k/8k `cos=0.999957-0.999962`; 6-step chain x 5 reps `min_cos=[0.999951..0.999509]`.
+
 ## 2026-11-19 - Gemini 4 Neon (XHigh) on 02: 36.66x (`interesting`), new #1 overall
 
 `agy` harness, `gemini-4-neon-xhigh`, single session on tetra GPU 0 (3:04 pm to 11:25 pm CST

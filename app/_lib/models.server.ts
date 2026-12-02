@@ -18,6 +18,7 @@ const LIVE_MODEL_SLUGS = new Set([
   "gemini-4-carbon-high",
   "gemini-4-neon-xhigh",
   "glm-5.3",
+  "global.amazon.ergo-1.0",
   "gpt-6-astra-pro",
   "gpt-6.2-astra",
   "kinetic-0715",

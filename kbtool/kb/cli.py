@@ -65,6 +65,7 @@ _NEED = {
     "hy3-claude": "TENCENT_API_KEY",  # legacy alias → TokenHub, not Claude Code
     "gemini": "GEMINI_API_KEY",
     "opencode-nemotron": "OPENROUTER_API_KEY",
+    "ergo-codex": "AWS_BEARER_TOKEN_BEDROCK",
 }
 
 
