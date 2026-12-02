@@ -74,21 +74,21 @@ TRACE_DATASETS = {
 # Pretty names keyed by canonical slug. Keep in sync with MODEL_NAMES in
 # app/_lib/charts.ts (that map is keyed by raw chart ids; this one by slug).
 MODEL_NAMES = {
-    "claude-opus-5": "Claude Opus 5",
-    "claude-opus-4-8": "Claude Opus 4.8",
-    "claude-opus-4-7": "Claude Opus 4.7",
-    "claude-opus-4-6": "Claude Opus 4.6",
-    "claude-sonnet-5": "Claude Sonnet 5",
-    "claude-fable-5": "Claude Fable 5",
-    "claude-fable-5-1": "Claude Fable 5.1",
-    "claude-fable-5-2": "Claude Fable 5.2",
+    "claude-opus-5": "Opus 5",
+    "claude-opus-4-8": "Opus 4.8",
+    "claude-opus-4-7": "Opus 4.7",
+    "claude-opus-4-6": "Opus 4.6",
+    "claude-sonnet-5": "Sonnet 5",
+    "claude-fable-5": "Fable 5",
+    "claude-fable-5-1": "Fable 5.1",
+    "claude-fable-5-2": "Fable 5.2",
     "glm-5.2": "GLM-5.2",
     "glm-5.3": "GLM-5.3",
     "glm-5.1": "GLM-5.1",
     "ox-alpha": "GLM-5.3 Flash",
     "gpt-5.5": "GPT-5.5",
     "gpt-5.6-sol": "GPT-5.6 Sol",
-    "gpt-6-astra-pro": "GPT-6 Astra Pro",
+    "gpt-6-astra-pro": "GPT-6 Astra",
     "gpt-6.2-astra": "GPT-6.2 Astra",
     "gpt-6-sol": "GPT-6 Sol",
     "gpt-6.1-sol": "GPT-6.1 Sol",
@@ -96,23 +96,23 @@ MODEL_NAMES = {
     "grok-4.5": "Grok 4.5",
     "grok-4.6": "Grok 4.6",
     "grok-4.7": "Grok 4.7",
-    "claude-opus-5-5": "Claude Opus 5.5",
-    "claude-sonnet-5-5": "Claude Sonnet 5.5",
-    "claude-haiku-5-5": "Claude Haiku 5.5",
+    "claude-opus-5-5": "Opus 5.5",
+    "claude-sonnet-5-5": "Sonnet 5.5",
+    "claude-haiku-5-5": "Haiku 5.5",
     "grok-build": "Grok Build",
     "minimax-m3": "MiniMax-M3",
     "kimi-k2.7-code": "Kimi K2.7-Code",
     "kimi-k2.6": "Kimi K2.6",
-    "kinetic-0715": "Kimi K3 (256k)",
+    "kinetic-0715": "Kimi K3",
     "kinetic-0715-1m": "Kimi K3 (1M)",
     "k3.1-pro": "Kimi K3.1 Pro",
     "composer-2.5-fast": "Composer 2.5 Fast",
     "composer-2.5": "Composer 2.5",
     "gemini-3.5-flash": "Gemini 3.5 Flash",
-    "gemini-3.8-flash-high": "Gemini 3.8 Flash (High)",
-    "gemini-4-argon-high": "Gemini 4 Argon (High)",
-    "gemini-4-carbon-high": "Gemini 4 Carbon (High)",
-    "gemini-4-neon-xhigh": "Gemini 4 Neon (XHigh)",
+    "gemini-3.8-flash-high": "Gemini 3.8 Flash",
+    "gemini-4-argon-high": "Argon",
+    "gemini-4-carbon-high": "Carbon",
+    "gemini-4-neon-xhigh": "Neon",
     "muse-spark-1.3": "Muse Spark 1.3",
     "gemini-3.1-pro-preview": "Gemini 3.1 Pro",
     "deepseek-v4-pro": "DeepSeek V4 Pro",
@@ -121,7 +121,7 @@ MODEL_NAMES = {
     "deepseek-flash": "DeepSeek V4.1 Flash",
     "deepseek-v4.1-flash-1017": "DeepSeek V4.1 Flash (1017)",
     "longcat-2.0": "LongCat 2.0",
-    "hy3": "Tencent Hy3",
+    "hy3": "Hy3",
     "qwen3.6-max-preview": "Qwen 3.6 Max Preview",
     "qwen3.6-plus": "Qwen 3.6 Plus",
     "qwen3.6-27b": "Qwen 3.6 27B",
@@ -131,7 +131,7 @@ MODEL_NAMES = {
     "mimo-v2.5-pro": "MiMo V2.5 Pro",
     "minimax-m2.7": "MiniMax M2.7",
     "nemotron-3-ultra-550b-a55b": "Nemotron 3 Ultra",
-    "global.amazon.ergo-1.0": "Amazon Ergo 1.0",
+    "global.amazon.ergo-1.0": "Ergo 1.0",
 }
 
 LAB_BY_PREFIX = [
@@ -885,6 +885,11 @@ def join_annotations(models: Models, bench: str, ann_dir: Path) -> tuple[list[st
                 ):
                     if a.get(key) is not None:
                         cell[key] = a[key]
+                ann_eff = str(a.get("effort") or "").strip()
+                if ann_eff:
+                    cell["effort"] = ann_eff
+                    if not block.get("effort"):
+                        block["effort"] = ann_eff
                 if a.get("correct") is not None:
                     cell["correct"] = bool(a["correct"])
                 cell["valid"] = (
@@ -899,6 +904,22 @@ def join_annotations(models: Models, bench: str, ann_dir: Path) -> tuple[list[st
                 )
                 if flagged or cell.get("verdict") in (None, "unaudited"):
                     cell["verdict"] = eff
+    # Backfill effort from explicit model-slug effort suffixes (-xhigh, -high, -medium, -low)
+    # when the harness baked thinking level into the model ID (e.g. gemini-4-neon-xhigh).
+    for slug, entry in models.by_slug.items():
+        m_suf = re.search(r"-(xhigh|high|medium|low|max)$", slug)
+        if not m_suf:
+            continue
+        inferred = m_suf.group(1)
+        blk = entry.get("benches", {}).get(bench)
+        if not blk:
+            continue
+        for b in [blk, *blk.get("gpus", {}).values()]:
+            if not b.get("effort"):
+                b["effort"] = inferred
+            for cell in b.get("cells", {}).values():
+                if not cell.get("effort"):
+                    cell["effort"] = inferred
     if n_retired:
         print(f"  {bench}: skipped {n_retired} annotations of retired problems {sorted(RETIRED_PROBLEMS[bench])}")
     return sorted(annotation_only), len(files) - n_retired

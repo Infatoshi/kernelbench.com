@@ -27,6 +27,7 @@ export interface ModelCell {
   tok_s?: number | null
   ctx?: Record<string, number>
   framework?: string | null
+  effort?: string | null
   solution_url: string | null
   trace_url: string | null
   /** baked rundetail fetch path; gpu-namespaced for non-canonical boards */
@@ -403,6 +404,7 @@ export interface ReportRow {
   slug: string
   name: string
   lab: string
+  effort: string | null
   subtitle: string
   passed: number
   total: number
@@ -628,6 +630,7 @@ export function reportCardForBench(
       slug: row.slug,
       name: model.name,
       lab: row.lab,
+      effort: view.effort ?? block.effort ?? null,
       subtitle: row.subtitle,
       passed,
       total,

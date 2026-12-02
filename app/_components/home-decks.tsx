@@ -372,6 +372,14 @@ function DeckPanel({ deck }: { deck: HomeDeck }) {
                 >
                   <LabMark row={row} />
                   <span className="hd-model-name">{row.name}</span>
+                  {row.effort && (
+                    <span
+                      className="hd-effort"
+                      title={`thinking effort: ${row.effort}`}
+                    >
+                      {row.effort}
+                    </span>
+                  )}
                 </Link>
                 <div className="hd-cells">
                   {row.chips.map((c, i) => {
@@ -435,6 +443,14 @@ function DeckPanel({ deck }: { deck: HomeDeck }) {
                         >
                           <LabMark row={row} />
                           <span className="hd-model-name">{row.name}</span>
+                          {row.effort && (
+                            <span
+                              className="hd-effort"
+                              title={`thinking effort: ${row.effort}`}
+                            >
+                              {row.effort}
+                            </span>
+                          )}
                         </Link>
                         <Chip
                           chip={chip}

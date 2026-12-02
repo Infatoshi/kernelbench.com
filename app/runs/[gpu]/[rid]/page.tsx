@@ -71,6 +71,7 @@ interface FoundCell {
   modelName: string
   modelSlug: string
   harness: string | null
+  effort: string | null
   cell: ModelCell
   auditSummary?: string
 }
@@ -80,12 +81,12 @@ async function findCell(gpu: string, rid: string): Promise<FoundCell | null> {
   for (const m of idx.models) {
     for (const [bench, block] of Object.entries(m.benches)) {
       if (!block) continue
-      const views: { g: string; cells: Record<string, ModelCell> }[] = [
-        { g: CANONICAL_GPU, cells: block.cells ?? {} },
+      const views: { g: string; cells: Record<string, ModelCell>; effort: string | null }[] = [
+        { g: CANONICAL_GPU, cells: block.cells ?? {}, effort: block.effort ?? null },
       ]
       for (const [g, v] of Object.entries(block.gpus ?? {}))
-        views.push({ g, cells: v.cells ?? {} })
-      for (const { g, cells } of views) {
+        views.push({ g, cells: v.cells ?? {}, effort: v.effort ?? block.effort ?? null })
+      for (const { g, cells, effort: viewEffort } of views) {
         if (g !== gpu) continue
         for (const [problem, cell] of Object.entries(cells)) {
           if (cell.run_id === rid) {
@@ -99,6 +100,7 @@ async function findCell(gpu: string, rid: string): Promise<FoundCell | null> {
               modelName: m.name,
               modelSlug: m.slug,
               harness: block.harness,
+              effort: cell.effort ?? audit?.effort ?? viewEffort ?? null,
               cell,
               auditSummary: audit?.summary,
             }
@@ -113,6 +115,7 @@ async function findCell(gpu: string, rid: string): Promise<FoundCell | null> {
           modelName: m.name,
           modelSlug: m.slug,
           harness: outcome.harness ?? block.harness,
+          effort: outcome.effort ?? block.effort ?? null,
           auditSummary: outcome.summary,
           cell: {
             run_id: outcome.run_id,
@@ -354,7 +357,7 @@ export default async function RunPage({
   const { gpu, rid } = await params
   const found = await findCell(gpu, rid)
   if (!found) notFound()
-  const { bench, problem, modelName, modelSlug, harness, cell, auditSummary } = found
+  const { bench, problem, modelName, modelSlug, harness, effort, cell, auditSummary } = found
 
   const detail = await loadDetail(gpu, rid)
   const solution = cell.solution_url
@@ -439,6 +442,7 @@ export default async function RunPage({
 
       <div className="rdetail-stats">
         {harness && <Stat label="harness" value={harness} />}
+        {effort && <Stat label="thinking" value={effort} />}
         {detail ? (
           <>
             <Stat label={detail.stats.resumed_segment ? "last resume" : "agent session"} value={fmtDuration(detail.stats.agent_s)} />
