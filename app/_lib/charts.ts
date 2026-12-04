@@ -119,6 +119,8 @@ export const MODEL_NAMES: Record<string, string> = {
   "qwen/qwen3.8-max": "Qwen 3.8 Max",
   "qwen4-max": "Qwen 4 Max",
   "qwen/qwen4-max": "Qwen 4 Max",
+  "qwen/qwen4-35b-a3b": "Qwen4 35B-A3B",
+  "minimax/minimax-m4": "MiniMax M4",
   "global.amazon.ergo-1.0": "Ergo 1.0",
 }
 
@@ -146,8 +148,10 @@ const LIVE_MODEL_IDS = new Set([
   "gpt-6.2-astra",
   "openai/gpt-6.2-astra",
   "kinetic-0715",
+  "minimax/minimax-m4",
   "qwen4-max",
   "qwen/qwen4-max",
+  "qwen/qwen4-35b-a3b",
 ])
 
 /** Keep charts on the same current-model roster as the homepage. */
@@ -327,6 +331,8 @@ const SHORT_NAMES: Record<string, string> = {
   "qwen/qwen3.8-max": "Qwen 3.8",
   "qwen4-max": "Qwen 4",
   "qwen/qwen4-max": "Qwen 4",
+  "qwen/qwen4-35b-a3b": "Qwen4 35B",
+  "minimax/minimax-m4": "MiniMax M4",
   "global.amazon.ergo-1.0": "Ergo 1.0",
 }
 

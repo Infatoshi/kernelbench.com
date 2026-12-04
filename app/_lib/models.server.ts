@@ -22,7 +22,9 @@ const LIVE_MODEL_SLUGS = new Set([
   "gpt-6-astra-pro",
   "gpt-6.2-astra",
   "kinetic-0715",
+  "minimax-m4",
   "qwen4-max",
+  "qwen4-35b-a3b",
 ])
 
 /** Models with published cells that are deliberately off the homepage and

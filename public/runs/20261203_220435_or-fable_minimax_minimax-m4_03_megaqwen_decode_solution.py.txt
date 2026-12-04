@@ -1,0 +1,708 @@
+"""Qwen3-0.6B-geometry fused decode megakernel for RTX PRO 6000 (SM120).
+
+One persistent cooperative CUDA kernel runs all layers x all decode steps of a
+launch.  6 hand-rolled grid barriers per layer replace 6 kernel launches; every
+phase is a streaming matvec / flash-decoding attention slice that keeps the
+GDDR7 bus saturated.  Weights are packed once into one contiguous 126 MB blob
+so the per-step access pattern is a fixed cyclic sweep that the 128 MB L2 can
+partially retain between decode steps.
+
+Numerics follow reference.py exactly: fp32 accumulation everywhere, bf16
+residual stream between layers, bf16 KV cache, RoPE with fp32 inv_freq.
+"""
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+OP_TYPE = "megaqwen_decode"
+SUPPORTED_PRECISIONS = ["bf16"]
+HARDWARE_REQUIRED = ["RTX_PRO_6000"]
+
+HIDDEN = 1024
+INTERMEDIATE = 3072
+NUM_Q = 16
+NUM_KV = 8
+HEAD_DIM = 128
+NUM_LAYERS = 4
+EPS = 1e-6
+
+# Steps fused into a single kernel launch.  The CPU-side RNG for the next chunk
+# overlaps the GPU work of the current one.
+_CHUNK = 32
+_CHUNK_FIRST = 4
+_PIN_RING = 8
+
+CUDA_SRC = r"""
+// Qwen3-0.6B-geometry fused decode megakernel (SM120 / RTX PRO 6000).
+// One persistent cooperative launch runs all layers x all decode steps.
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cstdint>
+#include <cstring>
+
+#ifndef L2_PIN
+#define L2_PIN 1
+#endif
+#ifndef L2_PIN_MB
+#define L2_PIN_MB 80
+#endif
+
+#define HIDDEN 1024
+#define INTER 3072
+#define NQ 16
+#define NKV 8
+#define HD 128
+#define NLAYERS 4
+#define QKV_ROWS 4096
+#define MAXCHUNK 24
+#define NWARP 32
+#define NTHREAD (NWARP * 32)
+
+// bar[0] = arrival counter, bar[1] = generation.  Host zeroes both per launch.
+__device__ __forceinline__ void grid_barrier(unsigned int* bar, unsigned int& gen, int nblocks) {
+    __threadfence();   // device-scope: order every thread's writes before the flag
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned int old;
+        asm volatile("atom.add.release.gpu.global.u32 %0, [%1], 1;"
+                     : "=r"(old) : "l"(bar) : "memory");
+        if (old == (unsigned)nblocks - 1) {
+            asm volatile("st.release.gpu.global.u32 [%0], 0;" ::"l"(bar) : "memory");
+            asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(bar + 1) : "memory");
+        } else {
+            unsigned int v;
+            do {
+                asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(bar + 1) : "memory");
+            } while (v == gen);
+        }
+    }
+    __syncthreads();
+    gen++;
+}
+
+__device__ __forceinline__ float bf2f(__nv_bfloat16 x) { return __bfloat162float(x); }
+__device__ __forceinline__ __nv_bfloat16 f2bf(float x) { return __float2bfloat16_rn(x); }
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+    return v;
+}
+
+__device__ __forceinline__ float dot8(uint4 w, const float* a) {
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&w);
+    float2 s = make_float2(0.f, 0.f);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        float2 f = __bfloat1622float2(wp[i]);
+        s.x = fmaf(f.x, a[2 * i], s.x);
+        s.y = fmaf(f.y, a[2 * i + 1], s.y);
+    }
+    return s.x + s.y;
+}
+
+// out[r] = sum_k W[r][k]*act[k] for rows [r0,r1); act in smem fp32. WPR warps per row.
+template <int WPR>
+__device__ __forceinline__ void matvec(const __nv_bfloat16* __restrict__ W,
+                                       const float* __restrict__ act, float* __restrict__ out,
+                                       int r0, int r1, int K, float* red) {
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nrows = r1 - r0;
+    const int rows_per_pass = NWARP / WPR;
+    const int klen = K / WPR;
+    for (int rb = 0; rb < nrows; rb += rows_per_pass) {
+        const int r = rb + (wid / WPR);
+        const int kpart = wid % WPR;
+        float acc = 0.f;
+        if (r < nrows) {
+            const __nv_bfloat16* wp = W + (size_t)(r0 + r) * K + (size_t)kpart * klen;
+            for (int i = lane * 8; i < klen; i += 256) {
+                uint4 v = __ldcg(reinterpret_cast<const uint4*>(wp + i));
+                acc += dot8(v, act + kpart * klen + i);
+            }
+        }
+        if (WPR == 1) {
+            acc = warp_sum(acc);
+            if (lane == 0 && r < nrows) out[r0 + r] = acc;
+        } else {
+            acc = warp_sum(acc);
+            if (lane == 0) red[wid] = acc;
+            __syncthreads();
+            if (kpart == 0 && r < nrows) {
+                float s = 0.f;
+#pragma unroll
+                for (int j = 0; j < WPR; j++) s += red[wid + j];
+                out[r0 + r] = s;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ __launch_bounds__(NTHREAD, 1) void decode_kernel(
+    const __nv_bfloat16* __restrict__ Wall,
+    __nv_bfloat16* __restrict__ kcache, __nv_bfloat16* __restrict__ vcache,
+    const __nv_bfloat16* __restrict__ xrnd, __nv_bfloat16* __restrict__ hstate,
+    const __nv_bfloat16* __restrict__ normw, const float* __restrict__ inv_freq,
+    float* __restrict__ buf_qkv, float* __restrict__ buf_attn, float* __restrict__ buf_o,
+    float* __restrict__ buf_gu, float* __restrict__ buf_mlp, float* __restrict__ buf_down,
+    float* __restrict__ buf_partl, float* __restrict__ buf_partacc,
+    __nv_bfloat16* __restrict__ buf_x, __nv_bfloat16* __restrict__ buf_xt,
+    unsigned int* __restrict__ bar,
+    int start_pos, int nsteps, int maxseq) {
+
+    __shared__ float s_act[INTER];
+    __shared__ float s_att[NWARP * HD];
+    __shared__ float s_q[2 * HD];
+    __shared__ float s_kv[2 * HD];
+    __shared__ float s_red[NWARP];
+    __shared__ float s_tmp[16];
+
+    const int bid = blockIdx.x, nblocks = gridDim.x, tid = threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
+    unsigned int gen = 0;
+
+    const size_t Lsz = (size_t)2048 * 1024 + 2 * (size_t)1024 * 1024 + (size_t)1024 * 2048 +
+                       2 * (size_t)3072 * 1024 + (size_t)1024 * 3072;
+    const size_t off_q = 0;
+    const size_t off_k = (size_t)2048 * 1024;
+    const size_t off_v = off_k + (size_t)1024 * 1024;
+    const size_t off_o = off_v + (size_t)1024 * 1024;
+    const size_t off_g = off_o + (size_t)1024 * 2048;
+    const size_t off_u = off_g + (size_t)3072 * 1024;
+    const size_t off_d = off_u + (size_t)3072 * 1024;
+
+    for (int step = 0; step < nsteps; step++) {
+        const int pos = start_pos + step;
+        const int L = pos + 1;
+        for (int ly = 0; ly < NLAYERS; ly++) {
+            const __nv_bfloat16* Wl = Wall + (size_t)ly * Lsz;
+            const __nv_bfloat16* nw = normw + (size_t)ly * (HIDDEN + 2 * HD);
+            __nv_bfloat16* kc = kcache + (size_t)ly * NKV * maxseq * HD;
+            __nv_bfloat16* vc = vcache + (size_t)ly * NKV * maxseq * HD;
+
+            // ---------------- norm1 ----------------
+            if (bid < 128) {
+                float ss = 0.f;
+                for (int i = tid; i < HIDDEN; i += NTHREAD) {
+                    float v;
+                    if (ly == 0) {
+                        __nv_bfloat16 h = (step == 0) ? __ldcg(hstate + i) : __ldcg(buf_x + i);
+                        __nv_bfloat16 r = __ldcg(xrnd + (size_t)step * HIDDEN + i);
+                        v = bf2f(f2bf(0.5f * bf2f(r) + 0.5f * bf2f(h)));
+                    } else {
+                        v = bf2f(__ldcg(buf_x + i));
+                    }
+                    s_act[i] = v;
+                    ss += v * v;
+                    if (ly == 0) buf_xt[i] = f2bf(v);
+                }
+                ss = warp_sum(ss);
+                if (lane == 0) s_red[wid] = ss;
+                __syncthreads();
+                if (wid == 0) {
+                    float t = (lane < NWARP) ? s_red[lane] : 0.f;
+                    t = warp_sum(t);
+                    if (lane == 0) s_tmp[0] = rsqrtf(t / HIDDEN + 1e-6f);
+                }
+                __syncthreads();
+                const float rs = s_tmp[0];
+                for (int i = tid; i < HIDDEN; i += NTHREAD)
+                    s_act[i] = s_act[i] * rs * bf2f(__ldcg(nw + i));
+                __syncthreads();
+                matvec<1>(Wl + off_q, s_act, buf_qkv, bid * 32, bid * 32 + 32, HIDDEN, s_red);
+            }
+            grid_barrier(bar, gen, nblocks);
+
+            // ---------------- attention ----------------
+            {
+                const int hkv = bid & 7;
+                const int c = bid >> 3;
+                const int nch = min(MAXCHUNK, (hkv < (nblocks & 7)) ? ((nblocks + 7) >> 3)
+                                                                  : (nblocks >> 3));
+                if (c < nch) {
+                    const int q0 = 2 * hkv;
+                    const size_t p0 = ((size_t)c * L + nch - 1) / nch;
+                    const size_t p1 = ((size_t)(c + 1) * L + nch - 1) / nch;
+                    __nv_bfloat16* kbase = kc + (size_t)hkv * maxseq * HD;
+                    __nv_bfloat16* vbase = vc + (size_t)hkv * maxseq * HD;
+                    const int d0 = (tid & 15) * 8;
+
+                    // --- q norm + rope for heads q0, q0+1 ---
+                    if (tid < 2 * HD) s_q[tid] = __ldcg(buf_qkv + q0 * HD + tid);
+                    __syncthreads();
+                    if (tid < 2 * HD) {
+                        float sq = s_q[tid] * s_q[tid];
+                        sq = warp_sum(sq);
+                        if (lane == 0) s_tmp[tid >> 5] = sq;
+                    }
+                    __syncthreads();
+                    if (tid < 2) {
+                        float s = 0.f;
+                        for (int i = 0; i < 4; i++) s += s_tmp[tid * 4 + i];
+                        s_tmp[8 + tid] = rsqrtf(s / HD + 1e-6f);
+                    }
+                    __syncthreads();
+                    if (tid < 2 * HD) {
+                        const int h = tid >> 7, d = tid & 127;
+                        s_q[tid] = s_q[tid] * s_tmp[8 + h] * bf2f(__ldcg(nw + 2 * HIDDEN + d));
+                    }
+                    __syncthreads();
+                    if (tid < 2 * HD) {
+                        const int h = tid >> 7, d = tid & 127;
+                        const float fr = pos * __ldcg(inv_freq + (d & 63));
+                        const float cs = cosf(fr), sn = sinf(fr);
+                        float a = s_q[tid], b, o;
+                        if (d < 64) { b = s_q[h * HD + d + 64]; o = a * cs - b * sn; }
+                        else { b = s_q[h * HD + d - 64]; o = b * sn + a * cs; }
+                        s_kv[tid] = o;
+                    }
+                    __syncthreads();
+                    float qa[8], qb[8];
+#pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        qa[j] = s_kv[d0 + j];
+                        qb[j] = s_kv[HD + d0 + j];
+                    }
+                    __syncthreads();   // everyone has read s_kv before it is reused for k
+
+                    // --- write k,v for current position if we own it ---
+                    if (pos >= (int)p0 && pos < (int)p1) {
+                        if (tid < HD) s_kv[tid] = __ldcg(buf_qkv + 2048 + hkv * HD + tid);
+                        __syncthreads();
+                        if (tid < HD) {
+                            float sq = s_kv[tid] * s_kv[tid];
+                            sq = warp_sum(sq);
+                            if (lane == 0) s_tmp[tid >> 5] = sq;
+                        }
+                        __syncthreads();
+                        if (tid == 0) {
+                            float s = 0.f;
+                            for (int i = 0; i < 4; i++) s += s_tmp[i];
+                            s_tmp[10] = rsqrtf(s / HD + 1e-6f);
+                        }
+                        __syncthreads();
+                        if (tid < HD) {
+                            const float rk = s_tmp[10];
+                            const int d = tid;
+                            const float fr = pos * __ldcg(inv_freq + (d & 63));
+                            const float cs = cosf(fr), sn = sinf(fr);
+                            float a = s_kv[d] * rk * bf2f(__ldcg(nw + 2 * HIDDEN + HD + d));
+                            float b;
+                            if (d < 64) b = s_kv[d + 64] * rk * bf2f(__ldcg(nw + 2 * HIDDEN + HD + d + 64));
+                            else b = s_kv[d - 64] * rk * bf2f(__ldcg(nw + 2 * HIDDEN + HD + d - 64));
+                            float o = (d < 64) ? (a * cs - b * sn) : (b * sn + a * cs);
+                            kbase[(size_t)pos * HD + d] = f2bf(o);
+                            vbase[(size_t)pos * HD + d] =
+                                f2bf(__ldcg(buf_qkv + 3072 + hkv * HD + d));
+                        }
+                        // the attention loop below re-reads this position with
+                        // __ldcg (L1-bypassing), so push the stores to L2 first
+                        __threadfence();
+                        __syncthreads();
+                    }
+
+                    float acca[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    float accb[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    float la = 0.f, lb = 0.f;
+                    const float scale = rsqrtf((float)HD);
+                    const int half = (tid >> 4) & 1;
+                    const unsigned hmask = half ? 0xffff0000u : 0x0000ffffu;
+                    for (size_t p = p0 + (size_t)wid * 2 + half; p < p1; p += (size_t)NWARP * 2) {
+                        uint4 kk = __ldcg(reinterpret_cast<const uint4*>(kbase + p * HD + d0));
+                        uint4 vv = __ldcg(reinterpret_cast<const uint4*>(vbase + p * HD + d0));
+                        float sa = dot8(kk, qa), sb = dot8(kk, qb);
+#pragma unroll
+                        for (int o = 8; o > 0; o >>= 1) {
+                            sa += __shfl_xor_sync(hmask, sa, o);
+                            sb += __shfl_xor_sync(hmask, sb, o);
+                        }
+                        float ea = __expf(sa * scale), eb = __expf(sb * scale);
+                        la += ea; lb += eb;
+                        const __nv_bfloat162* vp2 = reinterpret_cast<const __nv_bfloat162*>(&vv);
+#pragma unroll
+                        for (int j = 0; j < 4; j++) {
+                            float2 f = __bfloat1622float2(vp2[j]);
+                            acca[2 * j] = fmaf(ea, f.x, acca[2 * j]);
+                            acca[2 * j + 1] = fmaf(ea, f.y, acca[2 * j + 1]);
+                            accb[2 * j] = fmaf(eb, f.x, accb[2 * j]);
+                            accb[2 * j + 1] = fmaf(eb, f.y, accb[2 * j + 1]);
+                        }
+                    }
+                    la += __shfl_xor_sync(0xffffffff, la, 16);
+                    lb += __shfl_xor_sync(0xffffffff, lb, 16);
+#pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        acca[j] += __shfl_xor_sync(0xffffffff, acca[j], 16);
+                        accb[j] += __shfl_xor_sync(0xffffffff, accb[j], 16);
+                    }
+                    // reduce (l, acc) over the 32 warps, one q-head at a time
+#define REDUCE_HEAD(qh, ACC, L)                                                        \
+    if (lane < 16) {                                                                   \
+        float* dst = s_att + (size_t)wid * HD + lane * 8;                              \
+        _Pragma("unroll") for (int j = 0; j < 8; j++) dst[j] = ACC[j];                 \
+    }                                                                                  \
+    if (lane == 0) s_red[wid] = L;                                                     \
+    __syncthreads();                                                                   \
+    if (tid < 128) {                                                                   \
+        float s0 = 0.f;                                                                \
+        for (int w = 0; w < NWARP; w++) s0 += s_att[(size_t)w * HD + tid];             \
+        buf_partacc[((size_t)(qh)*MAXCHUNK + c) * HD + tid] = s0;                      \
+    }                                                                                  \
+    if (tid == 0) {                                                                    \
+        float l0 = 0.f;                                                                \
+        for (int w = 0; w < NWARP; w++) l0 += s_red[w];                                \
+        buf_partl[(size_t)(qh)*MAXCHUNK + c] = l0;                                     \
+    }                                                                                  \
+    __syncthreads();
+                    REDUCE_HEAD(q0, acca, la)
+                    REDUCE_HEAD(q0 + 1, accb, lb)
+#undef REDUCE_HEAD
+                }
+            }
+            grid_barrier(bar, gen, nblocks);
+
+            // ---------------- merge partials (16 blocks) ----------------
+            if (bid < NQ) {
+                const int hkvm = bid >> 1;
+                const int nch = min(MAXCHUNK, (hkvm < (nblocks & 7)) ? ((nblocks + 7) >> 3)
+                                                                    : (nblocks >> 3));
+                float s = 0.f;
+                if (tid < HD)
+                    for (int cc = 0; cc < nch; cc++)
+                        s += __ldcg(buf_partacc + ((size_t)bid * MAXCHUNK + cc) * HD + tid);
+                if (tid == 0) {
+                    float l = 0.f;
+                    for (int cc = 0; cc < nch; cc++) l += __ldcg(buf_partl + (size_t)bid * MAXCHUNK + cc);
+                    s_tmp[0] = 1.f / l;
+                }
+                __syncthreads();
+                if (tid < HD) buf_attn[bid * HD + tid] = s * s_tmp[0];
+            }
+            grid_barrier(bar, gen, nblocks);
+
+            // ---------------- O proj ----------------
+            if (bid < 128) {
+                for (int i = tid; i < 2048; i += NTHREAD) s_act[i] = __ldcg(buf_attn + i);
+                __syncthreads();
+                matvec<4>(Wl + off_o, s_act, buf_o, bid * 8, bid * 8 + 8, NQ * HD, s_red);
+            }
+            grid_barrier(bar, gen, nblocks);
+
+            // ---------------- norm2 + gate/up + swiglu ----------------
+            if (bid < 96) {
+                float ss = 0.f;
+                for (int i = tid; i < HIDDEN; i += NTHREAD) {
+                    float v = bf2f(__ldcg(ly == 0 ? buf_xt + i : buf_x + i)) + __ldcg(buf_o + i);
+                    s_act[i] = v;
+                    ss += v * v;
+                }
+                ss = warp_sum(ss);
+                if (lane == 0) s_red[wid] = ss;
+                __syncthreads();
+                if (wid == 0) {
+                    float t = (lane < NWARP) ? s_red[lane] : 0.f;
+                    t = warp_sum(t);
+                    if (lane == 0) s_tmp[0] = rsqrtf(t / HIDDEN + 1e-6f);
+                }
+                __syncthreads();
+                const float rs = s_tmp[0];
+                for (int i = tid; i < HIDDEN; i += NTHREAD)
+                    s_act[i] = s_act[i] * rs * bf2f(__ldcg(nw + HIDDEN + i));
+                __syncthreads();
+                const int j0 = bid * 32;
+                matvec<1>(Wl + off_g, s_act, buf_gu, j0, j0 + 32, HIDDEN, s_red);
+                __syncthreads();
+                matvec<1>(Wl + off_u, s_act, buf_gu + INTER, j0, j0 + 32, HIDDEN, s_red);
+                __syncthreads();
+                if (tid < 32) {
+                    float g = buf_gu[j0 + tid];
+                    float u = buf_gu[INTER + j0 + tid];
+                    buf_mlp[j0 + tid] = (g / (1.f + __expf(-g))) * u;
+                }
+            }
+            grid_barrier(bar, gen, nblocks);
+
+            // ---------------- down + residual ----------------
+            if (bid < 128) {
+                for (int i = tid; i < INTER; i += NTHREAD) s_act[i] = __ldcg(buf_mlp + i);
+                __syncthreads();
+                matvec<4>(Wl + off_d, s_act, buf_down, bid * 8, bid * 8 + 8, INTER, s_red);
+                __syncthreads();
+                if (tid < 8) {
+                    const int r = bid * 8 + tid;
+                    float y = (bf2f(__ldcg(ly == 0 ? buf_xt + r : buf_x + r)) + __ldcg(buf_o + r)) + buf_down[r];
+                    __nv_bfloat16 yb = f2bf(y);
+                    buf_x[r] = yb;
+                    if (ly == NLAYERS - 1 && step == nsteps - 1) hstate[r] = yb;
+                }
+            }
+            grid_barrier(bar, gen, nblocks);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- launcher
+void decode_launch_c(const void* W, void* kc, void* vc, const void* xrnd, void* hstate,
+                     const void* normw, const float* inv_freq, float* scratch, void* bufx,
+                     void* bufxt,
+                     unsigned int* bar, int start_pos, int nsteps, int maxseq, int nblocks,
+                     cudaStream_t stream) {
+    float* buf_qkv = scratch;
+    float* buf_attn = buf_qkv + 4096;
+    float* buf_o = buf_attn + 2048;
+    float* buf_gu = buf_o + 1024;
+    float* buf_mlp = buf_gu + 6144;
+    float* buf_down = buf_mlp + 3072;
+    float* buf_partl = buf_down + 1024;
+    float* buf_partacc = buf_partl + 16 * 24;
+#if L2_PIN
+    // Keep the 126 MB weight blob resident in L2 (128 MB) across decode steps:
+    // without this the 160 MB+ per-step working set thrashes the cache and the
+    // effective DRAM bandwidth drops by 2-4x.
+    static int pin_init = 0;
+    if (!pin_init) {
+        cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, L2_PIN_MB << 20);
+        pin_init = 1;
+    }
+    cudaStreamAttrValue attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.accessPolicyWindow.base_ptr = (void*)W;
+    attr.accessPolicyWindow.num_bytes = (size_t)80 << 20;  // pinned weight window
+    attr.accessPolicyWindow.hitRatio = 1.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+#endif
+    cudaMemsetAsync(bar, 0, 2 * sizeof(unsigned int), stream);
+    decode_kernel<<<nblocks, NTHREAD, 0, stream>>>(
+        (const __nv_bfloat16*)W, (__nv_bfloat16*)kc, (__nv_bfloat16*)vc,
+        (const __nv_bfloat16*)xrnd, (__nv_bfloat16*)hstate, (const __nv_bfloat16*)normw,
+        inv_freq, buf_qkv, buf_attn, buf_o, buf_gu, buf_mlp, buf_down, buf_partl, buf_partacc,
+        (__nv_bfloat16*)bufx, (__nv_bfloat16*)bufxt, bar, start_pos, nsteps, maxseq);
+}
+
+"""
+
+CPP_SRC = r"""
+#include <torch/extension.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+
+void decode_launch_c(const void* W, void* kc, void* vc, const void* xrnd, void* hstate,
+                     const void* normw, const float* inv_freq, float* scratch, void* bufx, void* bufxt,
+                     unsigned int* bar, int start_pos, int nsteps, int maxseq, int nblocks,
+                     cudaStream_t stream);
+
+void decode_launch(torch::Tensor W, torch::Tensor kc, torch::Tensor vc, torch::Tensor xrnd,
+                   torch::Tensor hstate, torch::Tensor normw, torch::Tensor inv_freq,
+                   torch::Tensor scratch, torch::Tensor bufx, torch::Tensor bufxt, torch::Tensor bar,
+                   int64_t start_pos, int64_t nsteps, int64_t maxseq, int64_t nblocks) {
+    decode_launch_c(W.data_ptr(), kc.data_ptr(), vc.data_ptr(), xrnd.data_ptr(),
+                    hstate.data_ptr(), normw.data_ptr(), inv_freq.data_ptr<float>(),
+                    scratch.data_ptr<float>(), bufx.data_ptr(), bufxt.data_ptr(),
+                    (unsigned int*)bar.data_ptr(), (int)start_pos, (int)nsteps, (int)maxseq,
+                    (int)nblocks, at::cuda::getCurrentCUDAStream());
+}
+"""
+
+_mod = None
+
+
+def _module():
+    global _mod
+    if _mod is None:
+        _mod = load_inline(
+            name="megaqwen_decode_sm120_v1",
+            cpp_sources=CPP_SRC,
+            cuda_sources=CUDA_SRC,
+            functions=["decode_launch"],
+            extra_cuda_cflags=["-O3", "-lineinfo"],
+            verbose=False,
+        )
+    return _mod
+
+
+class Block(nn.Module):
+    def __init__(self):
+        super().__init__()
+        H, I, D = HIDDEN, INTERMEDIATE, HEAD_DIM
+        self.input_ln = nn.Parameter(torch.ones(H, dtype=torch.bfloat16))
+        self.q_proj = nn.Parameter(torch.empty(NUM_Q * D, H, dtype=torch.bfloat16))
+        self.k_proj = nn.Parameter(torch.empty(NUM_KV * D, H, dtype=torch.bfloat16))
+        self.v_proj = nn.Parameter(torch.empty(NUM_KV * D, H, dtype=torch.bfloat16))
+        self.q_norm = nn.Parameter(torch.ones(D, dtype=torch.bfloat16))
+        self.k_norm = nn.Parameter(torch.ones(D, dtype=torch.bfloat16))
+        self.o_proj = nn.Parameter(torch.empty(H, NUM_Q * D, dtype=torch.bfloat16))
+        self.post_ln = nn.Parameter(torch.ones(H, dtype=torch.bfloat16))
+        self.gate_proj = nn.Parameter(torch.empty(I, H, dtype=torch.bfloat16))
+        self.up_proj = nn.Parameter(torch.empty(I, H, dtype=torch.bfloat16))
+        self.down_proj = nn.Parameter(torch.empty(H, I, dtype=torch.bfloat16))
+        for p in self.parameters():
+            if p is self.input_ln or p is self.post_ln or p is self.q_norm or p is self.k_norm:
+                continue
+            nn.init.normal_(p, std=0.02)
+
+
+class Model(nn.Module):
+    def __init__(self, num_layers: int = NUM_LAYERS, max_seq: int = 131072):
+        super().__init__()
+        self.num_layers = num_layers
+        self.max_seq = max_seq
+        self.blocks = nn.ModuleList([Block() for _ in range(num_layers)])
+
+
+class _Pack:
+    """Packed weights + scratch for one model / one cache geometry."""
+
+    def __init__(self, model: Model, max_seq: int, device):
+        ws = []
+        nw = []
+        for blk in model.blocks:
+            ws += [blk.q_proj, blk.k_proj, blk.v_proj, blk.o_proj,
+                   blk.gate_proj, blk.up_proj, blk.down_proj]
+            nw += [blk.input_ln, blk.post_ln, blk.q_norm, blk.k_norm]
+        self.W = torch.cat([w.detach().reshape(-1) for w in ws]).contiguous()
+        self.normw = torch.cat([w.detach().reshape(-1) for w in nw]).contiguous()
+        half = HEAD_DIM // 2
+        self.inv_freq = (1.0 / (10000 ** (torch.arange(0, half, dtype=torch.float32) / half)))
+        self.inv_freq = self.inv_freq.to(device)
+        self.scratch = torch.zeros(68000, dtype=torch.float32, device=device)
+        self.bufx = torch.zeros(HIDDEN, dtype=torch.bfloat16, device=device)
+        self.bufxt = torch.zeros(HIDDEN, dtype=torch.bfloat16, device=device)
+        self.bar = torch.zeros(2, dtype=torch.int32, device=device)
+        self.max_seq = max_seq
+        self.nblocks = torch.cuda.get_device_properties(device).multi_processor_count
+        self.ring = None
+        self.evts = None
+        self.slot = 0
+        self.xdev = torch.empty(_CHUNK * HIDDEN, dtype=torch.bfloat16, device=device)
+
+
+def _pack_for(model: Model, max_seq: int, device) -> _Pack:
+    # the packed weights are rebuilt if the parameters were re-loaded in place
+    key = (max_seq, device.index, tuple(p._version for p in model.parameters()))
+    cache = getattr(model, "_mq_pack", None)
+    if cache is None:
+        cache = {}
+        model._mq_pack = cache
+    if key not in cache:
+        cache.clear()
+        cache[key] = _Pack(model, max_seq, device)
+    return cache[key]
+
+
+def _kv_block(model: Model, caches, device, which: str):
+    """Return a contiguous [L, NKV, max_seq, HD] tensor holding `caches`."""
+    if isinstance(caches, torch.Tensor) and caches.dim() == 4:
+        return caches
+    store = getattr(model, "_mq_kv", None)
+    blk = store.get(which) if isinstance(store, dict) else None
+    if blk is not None and len(caches) == blk.shape[0]:
+        base = blk.data_ptr()
+        n = caches[0].numel() * caches[0].element_size()
+        if all(c.data_ptr() == base + i * n for i, c in enumerate(caches)):
+            return blk
+    blk = torch.stack([c.contiguous() for c in caches]).contiguous()
+    if not isinstance(store, dict):
+        store = {}
+        model._mq_kv = store
+    store[which] = blk
+    return blk
+
+
+def _run(pack: _Pack, hstate, kblk, vblk, start_pos, nsteps, seed, rng_off):
+    mod = _module()
+    g = torch.Generator(device="cpu")
+    g.manual_seed(seed + rng_off)
+    if pack.ring is None:
+        # Ring of pinned staging buffers: the H2D copy is async, so the CPU must
+        # not refill a buffer until the copy that reads it has executed --
+        # otherwise the next chunk's RNG clobbers the previous chunk's input.
+        pack.ring = [torch.empty(_CHUNK * HIDDEN, dtype=torch.bfloat16, pin_memory=True)
+                     for _ in range(_PIN_RING)]
+        pack.evts = [torch.cuda.Event() for _ in range(_PIN_RING)]
+    done = 0
+    first = True
+    while done < nsteps:
+        # small first chunk so the GPU starts before the rest of the RNG is drawn
+        n = min(_CHUNK_FIRST if first else _CHUNK, nsteps - done)
+        first = False
+        slot = pack.slot % _PIN_RING
+        buf = pack.ring[slot]
+        if pack.slot >= _PIN_RING:
+            pack.evts[slot].synchronize()
+        torch.randn(n * HIDDEN, generator=g, dtype=torch.bfloat16, out=buf[: n * HIDDEN])
+        pack.xdev[: n * HIDDEN].copy_(buf[: n * HIDDEN], non_blocking=True)
+        pack.evts[slot].record()
+        mod.decode_launch(pack.W, kblk, vblk, pack.xdev, hstate, pack.normw, pack.inv_freq,
+                          pack.scratch, pack.bufx, pack.bufxt, pack.bar, start_pos + done, n,
+                          pack.max_seq, pack.nblocks)
+        done += n
+        pack.slot += 1
+
+
+@torch.no_grad()
+def prefill(model: Model, ctx_len: int, seed: int, device=None):
+    """Build a KV cache of length ctx_len by sequential decode steps."""
+    device = device or next(model.parameters()).device
+    model = model.to(device).eval()
+    assert ctx_len <= model.max_seq
+    h = _seeded_hidden(seed, device)
+    max_seq = model.max_seq
+    pack = _pack_for(model, max_seq, device)
+    kblk = torch.zeros(model.num_layers, NUM_KV, max_seq, HEAD_DIM,
+                       dtype=torch.bfloat16, device=device)
+    vblk = torch.zeros_like(kblk)
+    model._mq_kv = {"k": kblk, "v": vblk}
+
+    if ctx_len > 0:
+        _run(pack, h, kblk, vblk, 0, ctx_len, seed, 1)
+    k_caches = [kblk[i] for i in range(model.num_layers)]
+    v_caches = [vblk[i] for i in range(model.num_layers)]
+    return h, k_caches, v_caches
+
+
+@torch.no_grad()
+def decode_steps(model: Model, hidden, k_caches, v_caches, start_pos: int, n_steps: int, seed: int):
+    """Run n_steps decode steps starting at start_pos (timed)."""
+    device = hidden.device
+    max_seq = k_caches[0].shape[1]
+    pack = _pack_for(model, max_seq, device)
+    kblk = _kv_block(model, k_caches, device, "k")
+    vblk = _kv_block(model, v_caches, device, "v")
+    if n_steps > 0:
+        _run(pack, hidden, kblk, vblk, start_pos, n_steps, seed, 2)
+    return hidden, k_caches, v_caches
+
+
+def _seeded_hidden(seed: int, device) -> torch.Tensor:
+    g = torch.Generator(device="cpu")
+    g.manual_seed(seed)
+    return torch.randn(HIDDEN, generator=g, dtype=torch.bfloat16).to(device)
+
+
+@torch.no_grad()
+def run(ctx_len: int, n_decode: int, seed: int, model: Model | None = None,
+        max_seq: int | None = None) -> dict:
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    max_seq = max_seq or max(ctx_len + n_decode, 512)
+    if model is None:
+        model = Model(NUM_LAYERS, max_seq)
+    elif getattr(model, "max_seq", 0) < ctx_len + n_decode:
+        raise ValueError(f"model.max_seq={getattr(model, 'max_seq', None)} too small for "
+                         f"ctx_len={ctx_len}+n_decode={n_decode}")
+    model = model.to(device).eval()
+    h, k_caches, v_caches = prefill(model, ctx_len, seed, device=device)
+    h, k_caches, v_caches = decode_steps(model, h, k_caches, v_caches, ctx_len, n_decode, seed)
+    return {"last_hidden": h.detach(), "ctx_len": ctx_len, "decode_steps": n_decode}
+
+
+def get_init_inputs():
+    return [NUM_LAYERS, 131072]
+
+
+def get_inputs():
+    return []
