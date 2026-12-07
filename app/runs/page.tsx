@@ -19,14 +19,14 @@ import { PageHead } from "@/app/_components/page-head"
 // and stays archived at /hard and Infatoshi/kernelbench-hard-traces).
 
 export const metadata: Metadata = {
-  title: "Audited GPU Kernel Run Index & Agent Transcripts",
+  title: "KernelBench Audited Run Index & Agent Transcripts",
   description:
     "Complete ledger of active KernelBench Mega and CUDA runs with isolated hardware measurements, reward-hack audit verdicts, redacted CUDA kernel source, and HuggingFace transcripts.",
   alternates: { canonical: "/runs" },
   openGraph: {
-    title: "Audited GPU Kernel Run Index · kernelbench.com",
+    title: "KernelBench Audited Run Index · kernelbench.com",
     description:
-      "Inspect every active Mega and CUDA agentic kernel run, per-shape roofline measurement, audit verdict, and transcript.",
+      "Inspect every active KernelBench Mega and CUDA agentic kernel run, per-shape roofline measurement, audit verdict, and transcript.",
     url: `${SITE_URL}/runs`,
   },
 }

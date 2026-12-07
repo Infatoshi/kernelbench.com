@@ -10,14 +10,14 @@ import { PageHead } from "@/app/_components/page-head"
 // column charts stay the comparison view — this is the roster.
 
 export const metadata: Metadata = {
-  title: "Ranked Frontier Models for GPU Kernel Optimization",
+  title: "KernelBench Model Leaderboard — Ranked Frontier Models",
   description:
-    "Full ranked directory of frontier AI coding agents evaluated on KernelBench Mega and KernelBench CUDA, with per-model pass counts, normalized board scores, and reward-hack audit records.",
+    "Full ranked directory of frontier AI coding agents evaluated on the KernelBench Mega and KernelBench CUDA leaderboards, with per-model pass counts, normalized board scores, and reward-hack audit records.",
   alternates: { canonical: "/models" },
   openGraph: {
-    title: "Ranked Frontier Models for GPU Kernel Optimization · kernelbench.com",
+    title: "KernelBench Model Leaderboard · kernelbench.com",
     description:
-      "Audited rankings and reward-hack integrity records for frontier models optimizing CUDA and fused GPU inference kernels.",
+      "Audited KernelBench rankings and reward-hack integrity records for frontier models optimizing CUDA and fused GPU inference kernels.",
     url: `${SITE_URL}/models`,
   },
 }
@@ -32,10 +32,27 @@ export default async function ModelsPage() {
         dangerouslySetInnerHTML={{
           __html: JSON.stringify({
             "@context": "https://schema.org",
-            "@type": "BreadcrumbList",
-            itemListElement: [
-              { "@type": "ListItem", position: 1, name: "kernelbench.com", item: SITE_URL },
-              { "@type": "ListItem", position: 2, name: "Models", item: `${SITE_URL}/models` },
+            "@graph": [
+              {
+                "@type": "BreadcrumbList",
+                itemListElement: [
+                  { "@type": "ListItem", position: 1, name: "KernelBench Leaderboard", item: SITE_URL },
+                  { "@type": "ListItem", position: 2, name: "Models", item: `${SITE_URL}/models` },
+                ],
+              },
+              {
+                "@type": "ItemList",
+                "@id": `${SITE_URL}/models#leaderboard`,
+                name: "KernelBench Ranked Frontier Models (Mega + CUDA)",
+                itemListOrder: "https://schema.org/ItemListOrderDescending",
+                numberOfItems: board.length,
+                itemListElement: board.map((row, i) => ({
+                  "@type": "ListItem",
+                  position: i + 1,
+                  name: `${row.name} (${row.lab})`,
+                  url: `${SITE_URL}/models/${row.slug}`,
+                })),
+              },
             ],
           }),
         }}

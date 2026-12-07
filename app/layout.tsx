@@ -14,11 +14,11 @@ const mono = JetBrains_Mono({
 export const metadata: Metadata = {
   metadataBase: new URL("https://kernelbench.com"),
   title: {
-    default: "kernelbench.com — Audited Agentic GPU Kernel & CUDA Optimization Leaderboard",
+    default: "KernelBench Leaderboard — Audited Agentic GPU Kernel & CUDA Benchmark",
     template: "%s · kernelbench.com",
   },
   description:
-    "Independent, reward-hack audited leaderboard for frontier AI models optimizing GPU kernels and CUDA inference operators. Every cell includes redacted kernel source, per-shape hardware roofline measurements, audit verdicts, and full HuggingFace agent transcripts.",
+    "Independent, reward-hack audited KernelBench leaderboard for frontier AI models optimizing GPU kernels and CUDA inference operators. Every cell includes redacted kernel source, per-shape hardware roofline measurements, audit verdicts, and full HuggingFace agent transcripts.",
   authors: [{ name: "Elliot Arledge", url: "https://elliotarledge.com" }],
   creator: "Elliot Arledge",
   publisher: "kernelbench.com",
@@ -37,6 +37,10 @@ export const metadata: Metadata = {
     },
   },
   keywords: [
+    "KernelBench leaderboard",
+    "KernelBench",
+    "KernelBench CUDA",
+    "KernelBench Mega",
     "GPU kernel optimization benchmark",
     "CUDA kernel leaderboard",
     "agentic GPU kernels",
@@ -51,7 +55,7 @@ export const metadata: Metadata = {
   ],
   openGraph: {
     type: "website",
-    title: "kernelbench.com — Audited Agentic GPU Kernel & CUDA Optimization Leaderboard",
+    title: "KernelBench Leaderboard — Audited Agentic GPU Kernel & CUDA Benchmark",
     description:
       "Independent, reward-hack audited GPU kernel and CUDA optimization benchmark for frontier coding agents. Full kernel source, hardware rooflines, and agent transcripts for every published result.",
     url: "https://kernelbench.com",
@@ -59,14 +63,14 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary",
-    title: "kernelbench.com — Audited Agentic GPU Kernel & CUDA Optimization Leaderboard",
+    title: "KernelBench Leaderboard — Audited Agentic GPU Kernel & CUDA Benchmark",
     description:
       "Reward-hack audited CUDA and fused megakernel benchmark for frontier AI models. Full source code, per-shape rooflines, and HuggingFace agent transcripts.",
     creator: "@elliotarledge",
   },
   other: {
     citation_title:
-      "kernelbench.com: Audited Agentic GPU Kernel & CUDA Optimization Benchmark",
+      "KernelBench Leaderboard (kernelbench.com): Audited Agentic GPU Kernel & CUDA Optimization Benchmark",
     citation_author: "Arledge, Elliot",
     citation_publication_date: "2026",
     citation_online_date: "2026",
@@ -111,6 +115,8 @@ function Footer() {
           <Link href="/runs">runs</Link>
           {" · "}
           <Link href="/hard">hard archive</Link>
+          {" · "}
+          <Link href="/kernelbench-vs-stanford-kernelbench">vs stanford</Link>
           {" · "}
           <a href="/llms.txt">llms.txt</a>
           {" · "}

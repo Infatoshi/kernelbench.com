@@ -83,8 +83,14 @@ export default async function HomePage() {
       {
         "@type": "WebSite",
         "@id": `${SITE_URL}/#website`,
-        name: "kernelbench.com",
-        alternateName: ["KernelBench", "KernelBench Mega", "KernelBench CUDA"],
+        name: "KernelBench Leaderboard (kernelbench.com)",
+        alternateName: [
+          "KernelBench",
+          "KernelBench Leaderboard",
+          "kernelbench.com",
+          "KernelBench Mega",
+          "KernelBench CUDA",
+        ],
         url: SITE_URL,
         author: {
           "@type": "Person",
@@ -102,8 +108,8 @@ export default async function HomePage() {
       {
         "@type": "Dataset",
         "@id": `${SITE_URL}/#dataset`,
-        name: "kernelbench.com — Audited Agentic GPU Kernel & CUDA Optimization Benchmark",
-        alternateName: ["KernelBench Mega", "KernelBench CUDA"],
+        name: "KernelBench Leaderboard — Audited Agentic GPU Kernel & CUDA Optimization Benchmark",
+        alternateName: ["KernelBench Leaderboard", "KernelBench", "KernelBench Mega", "KernelBench CUDA"],
         url: SITE_URL,
         description:
           "Qualitative, audit-first GPU kernel optimization benchmark evaluating frontier AI coding agents on real inference engine workloads (fused MoE, DeepSeek Native Sparse Attention, MegaQwen Decode, and Kimi-Linear Decode megakernel). Every published cell undergoes isolated hardware regrading and manual reward-hack, contamination, and rubric-leak auditing with full source code and transcripts.",
@@ -224,7 +230,7 @@ export default async function HomePage() {
       />
       <div className="home-intro">
         <h1 className="home-intro-title">
-          Audited Agentic GPU Kernel &amp; CUDA Optimization Benchmark
+          KernelBench Leaderboard — Audited GPU Kernel &amp; CUDA Benchmark
         </h1>
         <p className="home-intro-sub">
           Qualitative, reward-hack audited leaderboard for frontier coding agents optimizing inference engine kernels on real GPUs. Every cell links to its redacted kernel source, per-shape roofline breakdown, audit verdict, and full agent trace.
@@ -299,6 +305,8 @@ export default async function HomePage() {
               <Link href="/runs">Complete audited run index</Link>
               {" · "}
               <Link href="/hard">Deprecated Hard archive</Link>
+              {" · "}
+              <Link href="/kernelbench-vs-stanford-kernelbench">vs Stanford KernelBench</Link>
               {" · "}
               <a href="/llms.txt">llms.txt</a>
               {" · "}

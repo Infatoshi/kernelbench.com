@@ -1,46 +1,63 @@
 import type { MetadataRoute } from "next"
 import { loadAllModelIndex, RETIRED_MODEL_SLUGS } from "./_lib/models.server"
-import { collectPublicRunEntries, SITE_URL } from "./_lib/seo.server"
+import {
+  collectPublicRunEntries,
+  COMPARISON_PAGE_PATH,
+  COMPARISON_PAGE_UPDATED,
+  HARD_DEPRECATED_DATE,
+  latestModelTimestamp,
+  SITE_URL,
+} from "./_lib/seo.server"
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const idx = await loadAllModelIndex()
   const parsedDate = idx.generated ? new Date(idx.generated) : new Date()
-  const lastModified = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate
+  const siteLastMod = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate
+  const comparisonLastMod =
+    siteLastMod.getTime() > COMPARISON_PAGE_UPDATED.getTime()
+      ? siteLastMod
+      : COMPARISON_PAGE_UPDATED
 
   const staticEntries: MetadataRoute.Sitemap = [
     {
       url: SITE_URL,
-      lastModified,
+      lastModified: siteLastMod,
       changeFrequency: "daily",
       priority: 1.0,
     },
     {
       url: `${SITE_URL}/models`,
-      lastModified,
+      lastModified: siteLastMod,
       changeFrequency: "daily",
       priority: 0.9,
     },
     {
       url: `${SITE_URL}/runs`,
-      lastModified,
+      lastModified: siteLastMod,
       changeFrequency: "daily",
       priority: 0.85,
     },
     {
+      url: `${SITE_URL}${COMPARISON_PAGE_PATH}`,
+      lastModified: comparisonLastMod,
+      changeFrequency: "weekly",
+      priority: 0.85,
+    },
+    {
       url: `${SITE_URL}/llms.txt`,
-      lastModified,
+      lastModified: siteLastMod,
       changeFrequency: "daily",
       priority: 0.75,
     },
     {
       url: `${SITE_URL}/llms-full.txt`,
-      lastModified,
+      lastModified: siteLastMod,
       changeFrequency: "daily",
       priority: 0.7,
     },
     {
       url: `${SITE_URL}/hard`,
-      lastModified: new Date("2026-11-23T00:00:00Z"),
+      lastModified: HARD_DEPRECATED_DATE,
       changeFrequency: "monthly",
       priority: 0.45,
     },
@@ -50,15 +67,15 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     const retired = RETIRED_MODEL_SLUGS.has(m.slug)
     return {
       url: `${SITE_URL}/models/${m.slug}`,
-      lastModified,
+      lastModified: latestModelTimestamp(m, siteLastMod),
       changeFrequency: retired ? "monthly" : "weekly",
       priority: retired ? 0.5 : 0.8,
     }
   })
 
-  const runEntries: MetadataRoute.Sitemap = collectPublicRunEntries(idx).map((r) => ({
+  const runEntries: MetadataRoute.Sitemap = collectPublicRunEntries(idx, siteLastMod).map((r) => ({
     url: `${SITE_URL}/runs/${r.gpu}/${r.runId}`,
-    lastModified,
+    lastModified: r.lastModified,
     changeFrequency: r.bench === "hard" ? "yearly" : "monthly",
     priority: r.bench === "hard" ? 0.35 : 0.65,
   }))

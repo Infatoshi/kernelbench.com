@@ -19,7 +19,12 @@ import {
   type ModelIndex,
 } from "@/app/_lib/models"
 import { loadAllModelIndex } from "@/app/_lib/models.server"
-import { formatCellMetric, SITE_URL } from "@/app/_lib/seo.server"
+import {
+  formatCellMetric,
+  latestModelTimestamp,
+  SITE_URL,
+  TRACES_HF,
+} from "@/app/_lib/seo.server"
 import { PageHead } from "@/app/_components/page-head"
 
 // One static page per published model (and per audited-but-unpublished model,
@@ -67,15 +72,15 @@ export async function generateMetadata({
       ? `${audited} audited active sessions${flagged > 0 ? ` (${flagged} flagged)` : ", all clean"}`
       : "archived benchmark record"
   const description = parts.length
-    ? `${model.name} (${model.lab}) audited GPU kernel and CUDA optimization results on kernelbench.com. ${parts.join(" · ")}. ${auditNote}, with full kernel source and agent traces.`
-    : `${model.name} (${model.lab}) GPU kernel benchmark record, audit outcomes, kernel source, and transcripts on kernelbench.com.`
+    ? `${model.name} (${model.lab}) audited KernelBench GPU kernel and CUDA optimization results on kernelbench.com. ${parts.join(" · ")}. ${auditNote}, with full kernel source and agent traces.`
+    : `${model.name} (${model.lab}) KernelBench GPU kernel benchmark record, audit outcomes, kernel source, and transcripts on kernelbench.com.`
 
   return {
-    title: `${model.name} GPU Kernel & CUDA Benchmark Results`,
+    title: `${model.name} KernelBench Results — GPU Kernel & CUDA Benchmarks`,
     description,
     alternates: { canonical: `/models/${slug}` },
     openGraph: {
-      title: `${model.name} GPU Kernel & CUDA Results · kernelbench.com`,
+      title: `${model.name} KernelBench Results · kernelbench.com`,
       description,
       url: `${SITE_URL}/models/${slug}`,
     },
@@ -517,20 +522,111 @@ export default async function ModelPage({
   const audited = benches.reduce((s, b) => s + (model.benches[b]?.audited ?? 0), 0)
   const flagged = benches.reduce((s, b) => s + (model.benches[b]?.flagged ?? 0), 0)
 
+  const fallbackDate = idx.generated ? new Date(idx.generated) : new Date()
+  const modelLastMod = latestModelTimestamp(
+    model,
+    Number.isNaN(fallbackDate.getTime()) ? new Date() : fallbackDate,
+  )
+  const schemaBenches: Bench[] = benches.length > 0 ? benches : hasArchivedHard ? ["hard"] : []
+  const resultItems: { name: string; url: string }[] = []
+  for (const b of schemaBenches) {
+    const blk = model.benches[b]
+    if (!blk) continue
+    const probs = visibleProblems(
+      b,
+      idx.benches[b]?.problems?.length ? idx.benches[b].problems : Object.keys(blk.cells),
+    )
+    for (const p of probs) {
+      const c = blk.cells[p]
+      if (!c?.run_id) continue
+      const metric = formatCellMetric(b, p, c)
+      const status = c.valid && metric ? metric : c.outcome_label ?? c.failure_reason ?? c.verdict
+      resultItems.push({
+        name: `KernelBench ${BENCH_LABELS[b]} · ${problemLabel(p)}: ${status} (${c.verdict})`,
+        url: `${SITE_URL}/runs/${CANONICAL_GPU}/${c.run_id}`,
+      })
+    }
+  }
+  const modelStructuredData = {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "BreadcrumbList",
+        itemListElement: [
+          { "@type": "ListItem", position: 1, name: "KernelBench Leaderboard", item: SITE_URL },
+          { "@type": "ListItem", position: 2, name: "Models", item: `${SITE_URL}/models` },
+          { "@type": "ListItem", position: 3, name: model.name, item: `${SITE_URL}/models/${model.slug}` },
+        ],
+      },
+      {
+        "@type": "Dataset",
+        "@id": `${SITE_URL}/models/${model.slug}#dataset`,
+        name: `${model.name} KernelBench GPU Kernel & CUDA Benchmark Results`,
+        alternateName: [`${model.name} KernelBench`, `${model.name} CUDA benchmark`],
+        description: `Audited KernelBench GPU kernel and CUDA optimization results for ${model.name} (${model.lab}) on NVIDIA RTX PRO 6000 Blackwell and H100 PCIe, including ${passed}/${total} active canonical passes across ${audited} audited sessions with redacted kernel source and HuggingFace agent transcripts.`,
+        url: `${SITE_URL}/models/${model.slug}`,
+        isAccessibleForFree: true,
+        dateModified: modelLastMod.toISOString(),
+        creator: {
+          "@type": "Person",
+          name: "Elliot Arledge",
+          url: "https://elliotarledge.com",
+        },
+        publisher: {
+          "@type": "Person",
+          name: "Elliot Arledge",
+          url: "https://elliotarledge.com",
+        },
+        isPartOf: { "@id": `${SITE_URL}/#dataset` },
+        keywords: [
+          `${model.name} KernelBench`,
+          `${model.name} CUDA`,
+          `${model.lab} GPU kernel benchmark`,
+          "KernelBench leaderboard",
+          "reward-hack audited benchmark",
+        ],
+        variableMeasured: [
+          "Peak fraction of governing GPU hardware roofline (%)",
+          "Geomean inference latency across tensor shapes (ms)",
+          "Full-model decode speedup vs optimized PyTorch baseline (x)",
+          "Manual reward-hack, contamination, and rubric-leak audit verdict",
+        ],
+        distribution: [
+          {
+            "@type": "DataDownload",
+            name: "KernelBench Structured Model & Audit Index (JSON)",
+            encodingFormat: "application/json",
+            contentUrl: `${SITE_URL}/data/models.json`,
+          },
+          ...schemaBenches.map((b) => ({
+            "@type": "DataDownload",
+            name: `KernelBench ${BENCH_LABELS[b]} Agent Transcripts (HuggingFace)`,
+            encodingFormat: "application/x-ndjson",
+            contentUrl: TRACES_HF[b],
+          })),
+        ],
+      },
+      {
+        "@type": "ItemList",
+        "@id": `${SITE_URL}/models/${model.slug}#results`,
+        name: `${model.name} KernelBench Audited Benchmark Cells`,
+        numberOfItems: resultItems.length,
+        itemListElement: resultItems.map((item, i) => ({
+          "@type": "ListItem",
+          position: i + 1,
+          name: item.name,
+          url: item.url,
+        })),
+      },
+    ],
+  }
+
   return (
     <div id="top" className="space-y-6">
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{
-          __html: JSON.stringify({
-            "@context": "https://schema.org",
-            "@type": "BreadcrumbList",
-            itemListElement: [
-              { "@type": "ListItem", position: 1, name: "kernelbench.com", item: SITE_URL },
-              { "@type": "ListItem", position: 2, name: "Models", item: `${SITE_URL}/models` },
-              { "@type": "ListItem", position: 3, name: model.name, item: `${SITE_URL}/models/${model.slug}` },
-            ],
-          }),
+          __html: JSON.stringify(modelStructuredData),
         }}
       />
       <PageHead

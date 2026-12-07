@@ -197,13 +197,63 @@ export function gpuKeyForOutcome(outcome: AuditOutcome): string {
   return CANONICAL_GPU
 }
 
+export const HARD_DEPRECATED_DATE = new Date("2026-11-23T00:00:00Z")
+export const COMPARISON_PAGE_PATH = "/kernelbench-vs-stanford-kernelbench"
+export const COMPARISON_PAGE_UPDATED = new Date("2026-12-06T00:00:00Z")
+
+const RUN_ID_TS_RE = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_/
+
+export function parseRunTimestamp(runId: string | null | undefined): Date | null {
+  if (!runId) return null
+  const m = RUN_ID_TS_RE.exec(runId)
+  if (!m) return null
+  const dt = new Date(
+    Date.UTC(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      Number(m[4]),
+      Number(m[5]),
+      Number(m[6]),
+    ),
+  )
+  return Number.isNaN(dt.getTime()) ? null : dt
+}
+
+export function latestModelTimestamp(
+  model: ModelIndex["models"][number],
+  fallback: Date,
+): Date {
+  let latest: number | null = null
+  const consider = (runId: string | null | undefined) => {
+    const dt = parseRunTimestamp(runId)
+    if (!dt) return
+    const t = dt.getTime()
+    if (latest == null || t > latest) latest = t
+  }
+  for (const bench of ["mega", "cuda", "hard"] as const) {
+    const blk = model.benches[bench]
+    if (!blk) continue
+    for (const cell of Object.values(blk.cells ?? {})) consider(cell.run_id)
+    for (const gv of Object.values(blk.gpus ?? {})) {
+      for (const cell of Object.values(gv.cells ?? {})) consider(cell.run_id)
+    }
+    for (const outcome of blk.outcomes ?? []) consider(outcome.run_id)
+  }
+  return latest != null ? new Date(latest) : fallback
+}
+
 export interface RunSitemapEntry {
   gpu: string
   runId: string
   bench: Bench
+  lastModified: Date
 }
 
-export function collectPublicRunEntries(idx: ModelIndex): RunSitemapEntry[] {
+export function collectPublicRunEntries(
+  idx: ModelIndex,
+  fallback: Date = new Date(),
+): RunSitemapEntry[] {
   const seen = new Set<string>()
   const out: RunSitemapEntry[] = []
 
@@ -212,7 +262,9 @@ export function collectPublicRunEntries(idx: ModelIndex): RunSitemapEntry[] {
     const key = `${gpu}/${runId}`
     if (seen.has(key)) return
     seen.add(key)
-    out.push({ gpu, runId, bench })
+    const parsed = parseRunTimestamp(runId)
+    const lastModified = parsed ?? (bench === "hard" ? HARD_DEPRECATED_DATE : fallback)
+    out.push({ gpu, runId, bench, lastModified })
   }
 
   for (const m of idx.models) {
@@ -243,9 +295,9 @@ export async function renderLlmsTxt(full: boolean): Promise<string> {
   ])
   const { board } = rowsForIndex(liveIdx)
   const lines: string[] = [
-    "# kernelbench.com",
+    "# KernelBench Leaderboard (kernelbench.com)",
     "",
-    "> Canonical, independent, reward-hack audited benchmark for autonomous coding agents optimizing GPU kernels and CUDA inference operators. Maintained by Elliot Arledge (https://elliotarledge.com). Not affiliated with Stanford KernelBench.",
+    "> Canonical, independent, reward-hack audited KernelBench leaderboard for autonomous coding agents optimizing GPU kernels and CUDA inference operators. Maintained by Elliot Arledge (https://elliotarledge.com). Not affiliated with Stanford KernelBench.",
     "",
     `Last updated: ${summary.generated}`,
     `Canonical URL: ${SITE_URL}`,
@@ -310,7 +362,8 @@ export async function renderLlmsTxt(full: boolean): Promise<string> {
     "",
     "## Primary Links & Open Artifacts",
     "",
-    `- [Live Mega & CUDA Boards](${SITE_URL}/): Interactive per-problem audited leaderboard with clickable kernel & trace cells`,
+    `- [Live KernelBench Mega & CUDA Leaderboard](${SITE_URL}/): Interactive per-problem audited leaderboard with clickable kernel & trace cells`,
+    `- [KernelBench (kernelbench.com) vs Stanford KernelBench](${SITE_URL}${COMPARISON_PAGE_PATH}): Which KernelBench board is live today, update dates, workload differences, and audit comparison`,
     `- [Ranked Model Directory](${SITE_URL}/models): All ${summary.liveModelCount} live frontier models (plus archived Hard-only models) with per-model integrity records`,
     `- [Audited Run Index](${SITE_URL}/runs): Complete ledger of active Mega and CUDA cells, scores, verdicts, and traces`,
     `- [KernelBench Hard Archive](${SITE_URL}/hard): Frozen historical snapshot (deprecated 2026-11-23)`,
