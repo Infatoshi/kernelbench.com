@@ -34,6 +34,18 @@ The baseline is CPU-bound eager PyTorch, so the same kernel scores differently o
 - `check.py` loads the reference state dict with `strict=True`.
 - Forbidden framework shortcuts are declared in `problem.yaml` and rejected by `check.py`.
 
+## Race check (opt-in, advisory)
+
+Megakernels pass data between thread blocks through grid barriers, flags and counters in global memory. A handoff with no release or no acquire under the PTX memory model rarely fails on current GPUs, so `check.py` passes it (issue #15: 14 of 31 published cross-block-sync solutions race under the model, none failed `check.py` in normal runs).
+
+`KBH_REGRADE_RACE_CHECK=1` makes `scripts/regrade_sequential.sh` run `scripts/race_check.py` after a passing check: `check.py` again under [syncsan](https://github.com/ShreshthRajan/syncsan) (NVBit, `LD_PRELOAD` on the python process only, `SYNCSAN_WARP_ORDER=0`), with the racing instruction pairs recorded in `result.json` `race_check` and the report in `race.log`. `KBH_REGRADE_RACE_CHECK=adversarial` also replays, when pairs appear, with `SYNCSAN_ADVERSARIAL=1` (each racy load returns the stale value the PTX model allows) and `=control` (the same loads redirected, given their current values). `races_under_ptx` is true only when pairs exist, the adversarial check prints `FAIL`, and the control check passes. Nothing here changes `correct` or `peak_fraction`.
+
+- A pair alone is advisory. syncsan has false positives (WAR/WAW across release/acquire barriers, a counter reset after an `acq_rel` ticket), and some real races never change the output.
+- One kernel per replay: the solution kernel with the most cross-block sync in its source, helpers included (`python3 scripts/race_check.py --pick <problem_dir>`; it agrees with hand-picked kernels on the 34 published Mega and Hard solutions that sync across blocks), or `KBH_RACE_KERNEL`.
+- Not checked: distributed shared memory (clusters), programmatic dependent launch, races between lanes of one warp, `ld.global.nc` reads, ordering across kernels or streams. NVBit runs NVIDIA only.
+- Cost: each replay is one more `check.py` under NVBit, 37 to 101 s on published cells on the RTX PRO 6000; `adversarial` adds two replays (22 to 172 s each) when pairs appear (`DEVLOG.md` 2026-12-07).
+- Setup on the GPU box, once: `pip install syncsan && syncsan build --arch 120` (90 for H100, 100 for B200), or point `KBH_SYNCSAN_LIB` at a built `.so`. `KBH_RACE_TIMEOUT_SECONDS` (1800) caps each replay.
+
 ## Prompt Design
 
 Each `problems/<X>/PROMPT.txt` is a single human-voice task prompt. It names the hardware, points at `reference.py` and `solution.py`, inlines the required semantics and shape sweep, bans obvious vendor/framework shortcuts, and tells the agent to implement, profile, run `check.py`, run `benchmark.py`, and iterate.

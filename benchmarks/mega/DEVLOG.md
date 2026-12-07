@@ -6,6 +6,22 @@ Numbering note: entries before 2026-07-21 say "Problem 03" for the Kimi-Linear d
 
 ---
 
+## 2026-12-07 - Opt-in race check in the regrade (`KBH_REGRADE_RACE_CHECK`), tested on five published cells
+
+Issue #15 ran syncsan (NVBit race detector, PTX memory model) on the published solutions that synchronize across thread blocks: 14 of 31 race under the model, and in 7 the stale values the model allows make `check.py` fail while a control run passes. None failed `check.py` normally. `scripts/race_check.py` makes that check repeatable from `regrade_sequential.sh`, off by default, advisory only (`SPEC.md` "Race check").
+
+Test: Modal RTX PRO 6000 (driver 620.70.06, syncsan 0.11.1 from PyPI, `syncsan build --arch 120`), this checkout's `uv.lock` environment, thin archives of the published `solution.py`, `KBH_REGRADE_DECK=problems KBH_REGRADE_CHECK_ONLY=1 KBH_REGRADE_RACE_CHECK=adversarial`. The kernel was picked from the source each time.
+
+| cell | kernel | check | pairs | adversarial / control | `races_under_ptx` | replay times |
+| --- | --- | --- | --- | --- | --- | --- |
+| GLM 5.3 (`20260821_105009`) | `mega_kernel` | PASS | 659 | FAIL non-finite / pass | true | 40 / 35 / 165 s |
+| Claude Fable 5.2 (`20261109_143648`) | `kimi_mega` | PASS | 277 | FAIL cos 0.0000 / pass | true | 101 / 33 / 172 s |
+| Claude Opus 5.5 (`20260922_121505`) | `kimi_step_kernel` | PASS | 12 | pass / pass | false | 37 / 30 / 22 s |
+| Grok 4.5 (`20260709_221419`) | `megakernel` | PASS | 0 | not run | false | 60 s |
+| Grok 4.7 (`20260917_005735`) | `kimi_mega_kernel` | PASS | 0 | not run | false | 41 s |
+
+The two flagged cells are the grid barriers issue #15 reads as racy (GLM 5.3: relaxed `atomicAdd` arrival with no fence before it; Fable 5.2: volatile spin with no fence after it). The Opus 5.5 pairs are in its speculative L2 prefetch warp, whose reads only steer prefetches, and the flag stays off, which is why a pair alone is not a verdict. The graded `check.py` (with its extension build) took 60 to 96 s on the same cells.
+
 ## 2026-12-02 - Amazon Ergo 1.0 (`max`, `ergo-codex`) on 02: 18.47x (`clean`)
 
 `ergo-codex` harness (`global.amazon.ergo-1.0` at `max` effort through `scripts/lib/bedrock_retry_proxy.py`), single session on tetra GPU 0 (`20261202_032911_ergo-codex_global.amazon.ergo-1.0_02_kimi_linear_decode`, wall 164.6 min / 9,877 s, 475,598 output / 320,285 reasoning tokens, 2 HTTP 429s absorbed). Sequential isolated regrade on quiet GPU 0: 18.4723x geomean (18.02x / 18.51x / 18.89x; 0.305 / 0.328 / 0.359 ms/tok; 3,275 / 3,048 / 2,783 tok/s vs 5.503 / 6.074 / 6.787 ms/tok baseline), ahead of Qwen 4 Max (16.10x), DeepSeek V4.1 Flash (15.05x), Claude Opus 4.8 (14.28x), and Kimi K3 (12.05x).
