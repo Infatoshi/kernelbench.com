@@ -9,14 +9,16 @@ Emits a JSON object on stdout with normalized fields:
 
 Any field that is not reported by the given harness is null. The point is a
 single uniform shape across claude / zai-claude / minimax-claude / codex /
-kimi / droid / gemini / cursor / grok / opencode so result.json aggregation is
-cheap downstream. Coding-plan billing on the CLI does not expose per-token cost;
+kimi / droid / gemini / cursor / grok / opencode / opencode-nemotron /
+nvcf-nemotron / lfm-opencode / pi so result.json aggregation is cheap
+downstream. Coding-plan billing on the CLI does not expose per-token cost;
 transcripts still report the raw token counts, which is what matters for
 cross-model comparison.
 """
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -251,6 +253,48 @@ def _cursor(events: list[dict]) -> dict:
     return _empty()
 
 
+def _pi(events: list[dict]) -> dict:
+    """badlogic pi `--mode json`: each assistant turn ends with a `message_end`
+    event whose `message.usage` carries `{input, output, cacheRead, cacheWrite}`.
+    Compaction calls emit `compaction_start`/`compaction_end` without `message_end`
+    usage and are not included."""
+    def _num(val: object) -> int:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            return 0
+        return int(val)
+
+    inp = out = cr = cw = 0
+    cost = 0.0
+    saw = False
+    for e in events:
+        if e.get("type") != "message_end":
+            continue
+        msg = e.get("message") or {}
+        if msg.get("role") != "assistant":
+            continue
+        u = msg.get("usage") or {}
+        if not isinstance(u, dict) or not u:
+            continue
+        inp += _num(u.get("input"))
+        out += _num(u.get("output"))
+        cr += _num(u.get("cacheRead"))
+        cw += _num(u.get("cacheWrite"))
+        c = u["cost"].get("total") if isinstance(u.get("cost"), dict) else None
+        if isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) and c > 0:
+            cost += float(c)
+        saw = True
+    if not saw:
+        return _empty()
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "cache_read_tokens": cr,
+        "cache_creation_tokens": cw,
+        "reasoning_tokens": None,
+        "total_cost_usd": round(cost, 6) if cost > 0 else None,
+    }
+
+
 def _empty() -> dict:
     return {
         "input_tokens": None,
@@ -271,9 +315,11 @@ def extract(run_dir: Path, harness: str) -> dict:
     if harness == "kimi" and any(run_dir.glob("kimi_wire*.jsonl")):
         return _kimi_wire(run_dir)
     transcript = _read_jsonl(run_dir / "transcript.jsonl")
-    # Match the -claude suffix so every Claude-Code-routed provider
-    # (zai/minimax/kimi/deepseek/qwen-claude, ccr-claude) is covered, not just a
-    # hardcoded list that silently drops new routes (e.g. deepseek-claude) to null.
+    # Every Claude-Code-routed provider (zai/minimax/kimi/deepseek/qwen-claude,
+    # ccr-claude, native claude) and bare kimi emit the Anthropic-shape terminal
+    # {"type":"result"} (per-turn usage; cumulative modelUsage on the last one, see
+    # _claude_or_kimi). Match the -claude suffix so a newly
+    # added provider route is never silently dropped to null tokens.
     # or-fable / or-opus / openrouter-* are Claude Code pointed at OpenRouter:
     # same terminal {"type":"result"} shape, so the same extractor applies.
     if (harness == "claude" or harness == "kimi" or harness.endswith("-claude")
@@ -281,8 +327,10 @@ def extract(run_dir: Path, harness: str) -> dict:
         return _claude_or_kimi(transcript)
     if harness == "droid":
         return _droid(transcript)
-    if harness == "opencode":
+    if harness in ("opencode", "opencode-nemotron", "nvcf-nemotron", "lfm-opencode"):
         return _opencode(transcript)
+    if harness == "pi":
+        return _pi(transcript)
     if harness == "gemini":
         return _gemini(transcript)
     if harness == "cursor":

@@ -1903,8 +1903,11 @@ lfm["api"] = "openai-completions"
 lfm["apiKey"] = os.environ["KBMINI_PI_API_KEY"]
 models = lfm.setdefault("models", [])
 mid = os.environ["KBMINI_PI_MODEL"]
-if not any(m.get("id") == mid for m in models):
-    models.append({"id": mid, "input": ["text"]})
+existing = next((m for m in models if m.get("id") == mid), None)
+if existing is None:
+    models.append({"id": mid, "input": ["text"], "reasoning": True})
+else:
+    existing.setdefault("reasoning", True)
 path.write_text(json.dumps(data, indent=2) + "\n")
 PY
 }
@@ -3135,6 +3138,7 @@ case "$HARNESS" in
         ( cd "$PROBLEM_DIR" && "${KBH_SBX[@]}" timeout "$BUDGET_SECONDS" \
             env PATH="$HOME/.bun/bin:$PATH" \
             pi --provider lfm --model "$MODEL" --api-key "$KBMINI_API_KEY" \
+               --thinking "${REASONING_EFFORT:-off}" \
                --mode json --no-session -p "$PROMPT" ) \
             </dev/null > "$LOG_FILE" 2> "$STDERR_FILE" || HARNESS_EXIT=$?
         ;;
