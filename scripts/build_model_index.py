@@ -90,6 +90,7 @@ MODEL_NAMES = {
     "gpt-5.6-sol": "GPT-5.6 Sol",
     "gpt-6-astra-pro": "GPT-6 Astra",
     "gpt-6.2-astra": "GPT-6.2 Astra",
+    "gpt-6.3-astra": "GPT-6.3 Astra",
     "gpt-6-sol": "GPT-6 Sol",
     "gpt-6.1-sol": "GPT-6.1 Sol",
     "gpt-6-luna": "GPT-6 Luna",
@@ -128,8 +129,10 @@ MODEL_NAMES = {
     "qwen3.7-max": "Qwen 3.7 Max",
     "qwen3.8-max": "Qwen 3.8 Max",
     "qwen4-max": "Qwen 4 Max",
+    "qwen4-35b-a3b": "Qwen4 35B-A3B",
     "mimo-v2.5-pro": "MiMo V2.5 Pro",
     "minimax-m2.7": "MiniMax M2.7",
+    "minimax-m4": "MiniMax M4",
     "nemotron-3-ultra-550b-a55b": "Nemotron 3 Ultra",
     "global.amazon.ergo-1.0": "Ergo 1.0",
 }

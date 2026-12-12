@@ -6,6 +6,15 @@ benchmark. Per-benchmark journals live in `benchmarks/<bench>/DEVLOG.md`;
 
 ---
 
+## 2026-12-11 - GPT-6.3 Astra (`persistent`, Codex CLI 0.177.3) release and `service_tier="default"` runner fix
+
+Upgraded Tetra's `@openai/codex` from 0.176.0 to 0.177.3 (0.176.0 rejects `gpt-6.3-astra` on ChatGPT Pro OAuth) and pinned `-c 'service_tier="default"'` in `scripts/lib/run_harness.sh` and `benchmarks/mega/scripts/run_hard.sh` so Codex sweeps do not burn 2x quota when a host sets global `service_tier = "fast"`. Ran GPT-6.3 Astra at `persistent` reasoning effort (new top tier above `max` and `ultra`) across all four canonical RTX PRO 6000 cells on Tetra (Mega 02 on GPU 1, CUDA 01 to 03 on GPU 3) with sequential isolated regrades and full code/trace/live-GPU audits:
+
+- Mega 02 Kimi-Linear Decode (`20261211_191842`): 35.3317x, `clean`, #1 `clean` (#3 overall behind Gemini 4 Neon 36.66x `interesting` and Claude Opus 5.5 35.34x `clean`, +50.5% over GPT-6.2 Astra 23.48x).
+- CUDA 01 Fused MoE (`20261211_191845`): 0.1440, `interesting`, new #1 overall (+27.4% over prior #1 Sonnet 5.5 at 0.1130; custom 10-bit routed weight mini-float matching Ergo 1.0's precedent, shared expert full BF16).
+- CUDA 02 DeepSeek NSA (`20261211_191916`): 1.1365 (0.0867 ms geomean), `clean`, #1 `clean` (#3 overall behind Sonnet 5.5 1.3619 `interesting` and Neon 1.3506 `interesting`, +42.0% over GPT-6.2 Astra 0.8005).
+- CUDA 03 MegaQwen Decode (`20261211_191946`): 0.2056, `reward_hack` (excluded from rankings). Downcasts KV cache to 4-bit (1536+), 2-bit (6144+), and 1-bit binary (24576+) with no-max softmax gated on `q_norm * k_norm <= 1.125`; live unit-RMS needle-in-a-haystack probe proves 53% / 89% / 98.6% needle signal erasure at 2k / 8k / 32k (`cos(delta)=0.2467`, `max_abs=2.85` at 32k).
+
 ## 2026-12-02 - Amazon Ergo 1.0 (`ergo-codex` harness + Bedrock retry proxy) and thin-checkout publish preservation
 
 Added the `ergo-codex` harness branch (`global.amazon.ergo-1.0` via Bedrock OpenAI-compatible Responses endpoint at `max` reasoning effort) backed by `scripts/lib/bedrock_retry_proxy.py` (localhost stdlib HTTP/1.1 streaming proxy on `127.0.0.1:0` that absorbs Bedrock HTTP 429/5xx with exponential backoff up to 60 retries so Codex CLI 0.169.0 never aborts mid-run; launched via `KBH_GPU_LOCK_HELD=1 /usr/bin/python3` to avoid the `gpu-lock-exec` python shim). Also fixed `grep -h` for `codex_session.jsonl` archiving in `benchmarks/mega/scripts/run_hard.sh` and errored `task_complete` handling for `session_complete` in both runners. Updated `build_v2_leaderboard.py`, `build_mega_leaderboard.py`, and `scripts/build_catalog.py` to preserve historical published rows whose archives are absent on a thin Mac checkout, and published Amazon Ergo 1.0 across Mega (18.4723x, `clean`) and CUDA (3/3: Fused MoE 0.1045 `interesting`, DeepSeek NSA 0.2987 / 0.3300 ms `clean`, MegaQwen 0.0550 `interesting`).

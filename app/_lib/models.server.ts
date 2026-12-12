@@ -21,6 +21,7 @@ const LIVE_MODEL_SLUGS = new Set([
   "global.amazon.ergo-1.0",
   "gpt-6-astra-pro",
   "gpt-6.2-astra",
+  "gpt-6.3-astra",
   "kinetic-0715",
   "minimax-m4",
   "qwen4-max",

@@ -1,0 +1,852 @@
+"""GLM-5.x MoE inference on SM120.
+
+The state dict retains the four BF16 parameters. The first forward caches
+a scaled 10-bit representation of the routed weights to reduce DRAM traffic.
+Both shared matrices stay in BF16. The projections use BF16 tensor cores
+with FP32 accumulation, and the final weighted sum also runs in FP32.
+"""
+
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+_CPP = r"""
+#include <ATen/ops/empty.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAEvent.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/csrc/utils/pybind.h>
+
+using at::Tensor;
+using i64 = int64_t;
+
+void pack_cuda(const void* src, void* dst, bool shared, bool gate, cudaStream_t stream);
+void forward_cuda(int T, const void* x, const int64_t* ids, const void* weights, const void* w1,
+                  const void* w2, const void* s1, const void* s2, int* work, void* h, void* y,
+                  void* out, cudaStream_t stream);
+
+// The cache is local to one module. Each parameter is invalidated separately
+// on replacement, a device/storage change, or a PyTorch in-place update.
+struct Weight {
+    Tensor source, packed;
+    const void* ptr = nullptr;
+    i64 version = -1;
+    cudaStream_t producer = nullptr;
+    c10::cuda::CUDAEvent ready;
+
+    const void* get(const Tensor& w, bool shared, bool gate, c10::cuda::CUDAStream stream) {
+        const auto current = w.is_inference() ? -1 : w._version();
+        if (current < 0 || current != version || !w.is_same(source) || ptr != w.const_data_ptr() ||
+            !packed.defined() || packed.device() != w.device()) {
+            TORCH_CHECK(w.scalar_type() == at::kBFloat16 && w.dim() == 3 &&
+                            w.size(0) == (shared ? 1 : 256) && w.size(1) == 4096 &&
+                            w.size(2) == (gate ? 4096 : 2048),
+                        "Invalid GLM expert weight");
+            Tensor input = w.contiguous();
+            if (uintptr_t(input.data_ptr()) % 16) input = input.clone();
+            // Each pair of output rows has one FP32 scale after the 10-bit payload.
+            i64 bytes = shared ? 2 * w.numel() : w.numel() * 5 / 4 + w.size(0) * 4096 / 2 * 4;
+            version = -1;
+            packed = Tensor();
+            packed = at::empty({bytes}, w.options().dtype(at::kByte));
+            pack_cuda(input.const_data_ptr(), packed.data_ptr(), shared, gate, stream);
+            // A different stream may use the packed tensor, including during graph capture.
+            producer = stream.stream();
+            ready = c10::cuda::CUDAEvent(cudaEventDisableTiming | cudaEventExternal);
+            ready.record(stream);
+            source = w;
+            ptr = w.const_data_ptr();
+            version = current;
+        } else if (producer != stream.stream()) {
+            ready.block(stream);
+            c10::cuda::CUDACachingAllocator::recordStream(packed.storage().data_ptr(), stream);
+        }
+        return packed.const_data_ptr();
+    }
+};
+
+struct Inference {
+    Weight gate_up, down, shared_gate_up, shared_down;
+
+    Tensor forward(Tensor x, Tensor ids, Tensor weights, const Tensor& w1, const Tensor& w2,
+                   const Tensor& s1, const Tensor& s2) {
+        TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 4096 &&
+                        x.scalar_type() == at::kBFloat16,
+                    "Expected BF16 CUDA input [tokens, 4096]");
+        const auto device = x.device();
+        const c10::cuda::CUDAGuard guard(device);
+        const auto stream = c10::cuda::getCurrentCUDAStream();
+        const i64 t = x.size(0);
+        TORCH_CHECK(ids.device() == device && weights.device() == device && w1.device() == device &&
+                        w2.device() == device && s1.device() == device && s2.device() == device,
+                    "Input, routing and parameters must be on the same device");
+        TORCH_CHECK(ids.scalar_type() == at::kLong && weights.scalar_type() == at::kBFloat16 &&
+                        ids.dim() == 2 && ids.size(0) == t && ids.size(1) == 8 &&
+                        ids.sizes() == weights.sizes(),
+                    "Expected int64 indices and BF16 routing weights [tokens, 8]");
+        x = x.contiguous();
+        if (uintptr_t(x.data_ptr()) % 16) x = x.clone();
+        ids = ids.contiguous();
+        weights = weights.contiguous();
+        auto out = at::empty({t, 4096}, x.options());
+        if (t == 0) return out;
+        // The shared down result is FP32. Routed rows use BF16 for prefill
+        // and FP32 for decode. All workspace is specific to this invocation.
+        auto h = at::empty({9 * t, 2048}, x.options());
+        auto y = at::empty({(t == 1 ? 9 : 10) * t, 4096},
+                           x.options().dtype(t == 1 ? at::kFloat : at::kBFloat16));
+        Tensor work;
+        if (t > 1) {
+            // Histogram, route ranks, token indices and an upper bound on row tiles.
+            i64 tiles = (t * 8 + 63) / 64 + 256;
+            work = at::empty({260 + 16 * t + 4 * tiles}, x.options().dtype(at::kInt));
+        }
+        forward_cuda(t, x.const_data_ptr(), ids.const_data_ptr<i64>(), weights.const_data_ptr(),
+                     gate_up.get(w1, false, true, stream), down.get(w2, false, false, stream),
+                     shared_gate_up.get(s1, true, true, stream),
+                     shared_down.get(s2, true, false, stream), t > 1 ? work.data_ptr<int>() : nullptr,
+                     h.data_ptr(), y.data_ptr(), out.data_ptr(), stream);
+        return out;
+    }
+};
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    pybind11::class_<Inference>(m, "Inference", pybind11::module_local())
+        .def(pybind11::init<>())
+        .def("forward", &Inference::forward);
+}
+"""
+
+_CUDA = r"""
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cstdint>
+#include <stdexcept>
+
+namespace {
+using bf16 = __nv_bfloat16;
+using u32 = uint32_t;
+using i64 = int64_t;
+
+constexpr int H = 4096, I = 2048, E = 256, R = 8;
+static_assert(2 * I == H); // both projections have H physical output rows
+constexpr int RoutedN = 256, SharedN = 128;
+constexpr int RowTile = 64;
+constexpr int RoutedBits = 10;
+
+void check(cudaError_t status) {
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+// Weight transform. Each warp fragment represents 32 output channels x 16 K.
+// For W1, these are 16 gate and 16 corresponding up channels. For W2 they
+// are 32 adjacent down channels. Adjacent fragments along N form one strip
+// read by a CTA, so an entire K step is contiguous in device memory.
+template <int N, int D>
+__device__ __forceinline__ int fragment(int n32, int k16) {
+    constexpr int groups = N / 32;
+    return (n32 / groups * (D / 16) + k16) * groups + n32 % groups;
+}
+
+// A sign, two exponent bits and the original seven BF16 fraction bits.
+// After division by the power-of-two scale, magnitudes in [2^-6, 2^-3)
+// are exact. Smaller values use a uniform 2^-13 step including exact zero.
+__device__ __forceinline__ u32 encode(float x) {
+    u32 bits = __float_as_uint(x) >> 16;
+    int mag = bits & 0x7fff;
+    int code = mag >= 0x3c80 ? min(mag - 0x3c00, 511) : __float2int_rn(fabsf(x) * 8192.f);
+    return (bits & 0x8000) | code;
+}
+
+// Eight packed pairs per lane. Keep the first five in their natural
+// positions, then use bits 9..14 of each halfword for the other three.
+__device__ __forceinline__ void compress(u32* dst, int lane, const u32* r) {
+    uint4 q;
+    q.x = r[0] | ((r[5] << 9) & 0x7e007e00u);
+    q.y = r[1] | ((r[6] << 9) & 0x7e007e00u);
+    q.z = r[2] | ((r[7] << 9) & 0x7e007e00u);
+    q.w = r[3] | ((r[5] << 3) & 0x0e000e00u) | ((r[6] << 6) & 0x70007000u);
+    reinterpret_cast<uint4*>(dst)[lane] = q;
+    dst[128 + lane] = r[4] | ((r[7] << 3) & 0x0e000e00u) | ((r[5] >> 3) & 0x10001000u) |
+                      ((r[6] >> 2) & 0x20002000u) | ((r[7] >> 1) & 0x40004000u);
+}
+
+// Each CTA reads eight complete weight rows once. Keeping this chunk in
+// registers lets the CTA choose scales and encode without a second DRAM read.
+template <bool Gate>
+__global__ __launch_bounds__(1024) void pack_routed(const bf16* __restrict__ w,
+                                                    u32* __restrict__ packed, float* scales) {
+    constexpr int D = Gate ? H : I;
+    constexpr int Steps = D / 2048;
+    int tid = threadIdx.x;
+    int n32 = blockIdx.x / 4;
+    int pair = blockIdx.x % 4;
+    int lane = pair * 8 + tid % 8;
+    int first = n32 * (Gate ? 16 : 32);
+    if (Gate) first += (first / I) * I;
+    u32 reg[Steps][8], maxima[4] = {};
+
+    #pragma unroll
+    for (int j = 0; j < Steps; ++j) {
+        int k = (tid / 8 + j * 128) * 16 + 2 * (tid % 4);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            int row = first + lane / 4 + g % 2 * 8 + g / 2 * (Gate ? I : 16);
+            const u32* src = reinterpret_cast<const u32*>(w + i64(row) * D + k);
+            u32 a = src[0], b = src[4];
+            reg[j][2 * g] = a;
+            reg[j][2 * g + 1] = b;
+            maxima[g] = __vmaxu2(maxima[g], __vmaxu2(a & 0x7fff7fffu, b & 0x7fff7fffu));
+        }
+    }
+    __shared__ u32 partial[4][32];
+    __shared__ float inv[4];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        u32 v = __reduce_max_sync(0xffffffff, max(maxima[g] >> 16, maxima[g] & 65535u));
+        if (tid % 32 == 0) partial[g][tid / 32] = v;
+    }
+    __syncthreads();
+    if (tid < 128) {
+        int g = tid / 32;
+        u32 peak = __reduce_max_sync(0xffffffff, partial[g][tid % 32]);
+        if (tid % 32 == 0) {
+            int exponent = min(int(peak >> 7), 250);
+            int row = first + pair * 2 + g % 2 * 8 + g / 2 * (Gate ? I : 16);
+            // Place the largest magnitude in exponent bin 123 (2^-4).
+            scales[row / 2] = __uint_as_float((exponent + 4) << 23);
+            inv[g] = __uint_as_float((250 - exponent) << 23);
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < Steps; ++j) {
+        u32 r[8];
+        #pragma unroll
+        for (int a = 0; a < 8; ++a) {
+            u32 word = reg[j][a];
+            float lo = __uint_as_float(word << 16) * inv[a / 2];
+            float hi = __uint_as_float(word & 0xffff0000u) * inv[a / 2];
+            r[a] = encode(lo) | (encode(hi) << 16);
+        }
+        int f = fragment<RoutedN, D>(n32, tid / 8 + j * 128);
+        compress(packed + i64(f) * 160, lane, r);
+    }
+}
+
+// Keep the shared expert at full 16-bit precision. Its weights are reused
+// across the whole batch, and its result is added without a routing factor.
+template <bool Gate>
+__global__ void pack_shared(const bf16* __restrict__ w, u32* __restrict__ packed) {
+    constexpr int D = Gate ? H : I, Groups = SharedN / 32;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int lane = idx % 32, f = idx / 32;
+    int group = (f / Groups) / (D / 16) * Groups + f % Groups;
+    int k = ((f / Groups) % (D / 16)) * 16 + lane % 4 * 2;
+    int n = group * (Gate ? 16 : 32) + lane / 4;
+    u32 r[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int row = n + i / 4 * (Gate ? I : 16) + i / 2 % 2 * 8;
+        r[i] = *reinterpret_cast<const u32*>(w + row * D + k + i % 2 * 8);
+    }
+    auto* dest = reinterpret_cast<uint4*>(packed) + f * 64;
+    dest[lane] = make_uint4(r[0], r[1], r[2], r[3]);
+    dest[lane + 32] = make_uint4(r[4], r[5], r[6], r[7]);
+}
+
+template <bool Gate>
+void prepare(const bf16* w, u32* packed, bool shared, cudaStream_t stream) {
+    constexpr int D = Gate ? H : I;
+    if (shared) {
+        pack_shared<Gate><<<H * D / 16 / 256, 256, 0, stream>>>(w, packed);
+    } else {
+        auto* scales = reinterpret_cast<float*>(packed + i64(E) * H * D * RoutedBits / 32);
+        pack_routed<Gate><<<E * H / 8, 1024, 0, stream>>>(w, packed, scales);
+    }
+}
+
+// Restore two magnitudes in parallel. In the lowest exponent bin, the
+// expression 2*v - 2^-6 restores the uniformly spaced values near zero.
+__device__ __forceinline__ u32 expand_pair(u32 code, u32 sign) {
+    u32 v, f;
+    v = (code & 0x01ff01ffu) | 0x3c003c00u;
+    asm("fma.rn.bf16x2 %0,%1,%2,%3;" : "=r"(f) : "r"(v), "r"(0x40004000), "r"(0xbc80bc80));
+    asm("min.bf16x2 %0,%1,%2;" : "=r"(f) : "r"(f), "r"(v));
+    return f | (sign & 0x80008000u);
+}
+
+__device__ __forceinline__ void unpack(u32* r, uint4 q, u32 e) {
+    r[0] = expand_pair(q.x, q.x);
+    r[1] = expand_pair(q.y, q.y);
+    r[2] = expand_pair(q.z, q.z);
+    r[3] = expand_pair(q.w, q.w);
+    r[4] = expand_pair(e, e);
+    r[5] = expand_pair(((q.x >> 9) & 0x003f003fu) | ((q.w >> 3) & 0x01c001c0u), e << 3);
+    r[6] = expand_pair(((q.y >> 9) & 0x003f003fu) | ((q.w >> 6) & 0x01c001c0u), e << 2);
+    r[7] = expand_pair(((q.z >> 9) & 0x003f003fu) | ((e >> 3) & 0x01c001c0u), e << 1);
+}
+
+// Routing stores one packed row per (token, route). All the row tiles of an
+// expert are adjacent. rank maps the original route to its packed row while
+// token maps the packed row back to the source token for the first projection.
+struct alignas(16) Tile {
+    int expert, first_tile, first_row, rows;
+};
+
+__global__ void count_routes(const i64* ids, int* counts, int* rank, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) rank[i] = atomicAdd(counts + ids[i], 1);
+}
+
+__device__ __forceinline__ int scan_warp(int x) {
+    #pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+        int y = __shfl_up_sync(0xffffffff, x, d);
+        if ((threadIdx.x & 31) >= d) x += y;
+    }
+    return x;
+}
+
+// Two simultaneous exclusive scans, one in rows and one in tiles. This
+// keeps the expert histogram and the variable launch count on the GPU.
+__global__ void make_tiles(int* counts, Tile* schedule) {
+    __shared__ int nr[8], nb[8];
+    int e = threadIdx.x, warp = e / 32, lane = e % 32;
+    int rows = counts[e], blocks = (rows + RowTile - 1) / RowTile;
+    int r = scan_warp(rows), b = scan_warp(blocks);
+    if (lane == 31) {
+        nr[warp] = r;
+        nb[warp] = b;
+    }
+    __syncthreads();
+    int dr = scan_warp(lane < 8 ? nr[lane] : 0);
+    int db = scan_warp(lane < 8 ? nb[lane] : 0);
+    int before_r = __shfl_sync(0xffffffff, dr, (warp + 31) & 31);
+    int before_b = __shfl_sync(0xffffffff, db, (warp + 31) & 31);
+    r += (warp ? before_r : 0) - rows;
+    b += (warp ? before_b : 0) - blocks;
+    counts[e] = r;
+    int total = __shfl_sync(0xffffffff, db, 7);
+    if (e == 0) counts[E] = total;
+    for (int i = 0; i < blocks; ++i)
+        schedule[b + i] = Tile{e, b, r, rows};
+}
+
+__global__ void assign_rows(const i64* ids, const int* offsets, int* rank, int* token, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        int row = offsets[ids[i]] + rank[i];
+        rank[i] = row;
+        token[row] = i / R;
+    }
+}
+
+__device__ __forceinline__ float swiglu(float gate, float up) {
+    return (gate * up) / (1.f + __expf(-gate));
+}
+
+__device__ __forceinline__ void copy16(u32 dst, const uint4* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
+}
+__device__ __forceinline__ void commit() {
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+template <int Groups>
+__device__ __forceinline__ void wait_group() {
+    asm volatile("cp.async.wait_group %0;" ::"n"(Groups) : "memory");
+    __syncthreads();
+}
+__device__ __forceinline__ uint4 load_matrix(u32 ptr) {
+    uint4 a;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w)
+                 : "r"(ptr));
+    return a;
+}
+__device__ __forceinline__ uint4 load_vector(u32 ptr) {
+    uint4 v;
+    asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "r"(ptr));
+    return v;
+}
+__device__ __forceinline__ void mma(float* c, uint4 a, u32 b0, u32 b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+}
+
+// M rows by N physical channels, with K=32 and a circular shared-memory
+// pipeline. The W1 accumulator holds gate and up together for a fused SiLU
+// epilogue. W2 consumes the resulting BF16 activations directly.
+template <int M, int N, int WM, int WN, int Stages, bool Gate, bool Shared>
+struct Gemm {
+    static constexpr int K = 32, D = Gate ? H : I;
+    static constexpr int Bits = Shared ? 16 : RoutedBits;
+    static constexpr int Threads = (M / WM) * (N / WN) * 32;
+    static constexpr int SizeA = M * K * 2, SizeB = N * K * Bits / 8;
+    static constexpr int Step = SizeA + SizeB, Bytes = Step * Stages;
+    static constexpr int ALoads = (SizeA / 16 + Threads - 1) / Threads;
+    static constexpr int BLoads = (SizeB / 16 + Threads - 1) / Threads;
+    static_assert(M % WM == 0 && N % WN == 0 && WM % 16 == 0 && WN % 32 == 0);
+    int tid;
+    const uint4* a[ALoads];
+    const uint4* b;
+    float acc[WM / 16][WN / 8][4];
+
+    // XOR-swizzle 16-byte vectors within each activation row.
+    __device__ static __forceinline__ u32 swizzle(int v) {
+        return (v ^ ((v >> 2) & 3)) * 16;
+    }
+    __device__ __forceinline__ void enqueue(u32 dst, int k) const {
+        #pragma unroll
+        for (int j = 0; j < BLoads; ++j) {
+            int v = tid + j * Threads;
+            if (j < BLoads - 1 || SizeB % (16 * Threads) == 0 || v < SizeB / 16)
+                copy16(dst + SizeA + v * 16, b + j * Threads + k * (N * Bits / 128));
+        }
+        #pragma unroll
+        for (int j = 0; j < ALoads; ++j) {
+            int v = tid + j * Threads;
+            if (j < ALoads - 1 || SizeA % (16 * Threads) == 0 || v < SizeA / 16)
+                copy16(dst + swizzle(v), a[j] + k / 8);
+        }
+        commit();
+    }
+    __device__ __forceinline__ void consume(u32 base, u32 ptrA, int lane, int wn) {
+        #pragma unroll
+        for (int p = 0; p < K / 16; ++p) {
+            uint4 ra[WM / 16];
+            u32 rb[WN / 32][8];
+            #pragma unroll
+            for (int j = 0; j < WN / 32; ++j) {
+                int frag = wn / 32 + j + p * (N / 32);
+                u32 buf = base + SizeA + frag * (64 * Bits);
+                uint4 q = load_vector(buf + 16 * lane);
+                if constexpr (Shared) {
+                    uint4 t = load_vector(buf + 512 + 16 * lane);
+                    rb[j][0] = q.x;
+                    rb[j][1] = q.y;
+                    rb[j][2] = q.z;
+                    rb[j][3] = q.w;
+                    rb[j][4] = t.x;
+                    rb[j][5] = t.y;
+                    rb[j][6] = t.z;
+                    rb[j][7] = t.w;
+                } else {
+                    u32 e;
+                    asm volatile("ld.shared.b32 %0, [%1];" : "=r"(e) : "r"(buf + 512 + 4 * lane));
+                    unpack(rb[j], q, e);
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < WM / 16; ++i)
+                ra[i] = load_matrix(((base + ptrA) ^ (p * 32)) + i * 16 * K * 2);
+            #pragma unroll
+            for (int i = 0; i < WM / 16; ++i)
+                #pragma unroll
+                for (int j = 0; j < WN / 32; ++j)
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        int col = Gate ? (j * 2 + u % 2 + u / 2 * (WN / 16)) : (j * 4 + u);
+                        mma(acc[i][col], ra[i], rb[j][u * 2], rb[j][u * 2 + 1]);
+                    }
+        }
+    }
+    __device__ __forceinline__ void run(const uint4* input, const uint4* weight, void* output,
+                                        const int* token, const float* scales, int first, int rows,
+                                        int tile_n, u32 sm) {
+        tid = threadIdx.x;
+        // Keep the lane address calculation outside the K loop.
+        asm("" : "+r"(tid));
+        int warp = tid / 32, lane = tid % 32;
+        int wm = (warp / (N / WN)) * WM, wn = (warp % (N / WN)) * WN;
+        int col0 = (tile_n * N + wn) / (Gate ? 2 : 1) + (lane % 4) * 2;
+        float scale[WN / 8];
+        if constexpr (!Shared) {
+            #pragma unroll
+            for (int g = 0; g < WN / 8; ++g) {
+                int off = Gate ? g % (WN / 16) * 8 + g / (WN / 16) * I : g * 8;
+                scale[g] = scales[(col0 + off) / 2];
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < ALoads; ++j) {
+            int v = tid + j * Threads;
+            int row = first + min(v / (K / 8), rows - 1);
+            if constexpr (Gate && !Shared) row = token[row];
+            a[j] = input + i64(row) * (D / 8) + v % (K / 8);
+        }
+        b = weight + tile_n * N * (D * Bits / 128) + tid;
+        // Prime the ring with two K tiles. The next copy overlaps MMA on
+        // the oldest tile, and one newer group may still be in flight.
+        #pragma unroll
+        for (int s = 0; s < Stages - 1; ++s)
+            enqueue(sm + s * Step, s * K);
+        #pragma unroll
+        for (int i = 0; i < WM / 16; i++)
+            #pragma unroll
+            for (int j = 0; j < WN / 8; j++)
+                #pragma unroll
+                for (int k = 0; k < 4; k++)
+                    acc[i][j][k] = 0.f;
+        wait_group<Stages - 2>();
+        int read = 0, write = (Stages - 1) * Step;
+        u32 ptrA = swizzle((wm + lane % 16) * (K / 8) + lane / 16);
+        #pragma unroll 3
+        for (int k = (Stages - 1) * K; k < D; k += K) {
+            enqueue(sm + write, k);
+            consume(sm + read, ptrA, lane, wn);
+            write = read;
+            read = (read == (Stages - 1) * Step ? 0 : read + Step);
+            wait_group<Stages - 2>();
+        }
+        // Empty groups drain the pipeline without any out-of-bounds reads.
+        #pragma unroll
+        for (int s = 0; s < Stages - 1; ++s) {
+            commit();
+            consume(sm + read, ptrA, lane, wn);
+            read = (read == (Stages - 1) * Step ? 0 : read + Step);
+            wait_group<Stages - 2>();
+        }
+
+        #pragma unroll
+        for (int i = 0; i < WM / 16; i++) {
+            #pragma unroll
+            for (int r = 0; r < 2; r++) {
+                int row = wm + i * 16 + 8 * r + lane / 4;
+                if (row < rows) {
+                    i64 pos = i64(first + row) * (Gate ? I : H) + col0;
+                    #pragma unroll
+                    for (int j = 0; j < WN / (Gate ? 16 : 8); ++j) {
+                        float s = Shared ? 1.f : scale[j];
+                        float a0 = acc[i][j][2 * r] * s, a1 = acc[i][j][2 * r + 1] * s;
+                        if constexpr (Gate) {
+                            float up = Shared ? 1.f : scale[j + WN / 16];
+                            a0 = swiglu(a0, acc[i][j + WN / 16][2 * r] * up);
+                            a1 = swiglu(a1, acc[i][j + WN / 16][2 * r + 1] * up);
+                        }
+                        if constexpr (!Gate && Shared)
+                            static_cast<float2*>(output)[pos / 2 + j * 4] = make_float2(a0, a1);
+                        else
+                            static_cast<__nv_bfloat162*>(output)[pos / 2 + j * 4] =
+                                __floats2bfloat162_rn(a0, a1);
+                    }
+                }
+            }
+        }
+    }
+};
+
+struct Params {
+    int T;
+    const uint4 *x, *w1, *w2, *s1, *s2;
+    const i64* ids;
+    const bf16* weights;
+    int* work;
+    uint4 *h, *y;
+    bf16* out;
+    cudaStream_t stream;
+};
+
+template <int M, bool Gate>
+using RoutedGemm = Gemm<M, RoutedN, M, 64, 3, Gate, false>;
+template <bool Gate>
+using SharedGemm = Gemm<128, SharedN, 64, 64, 3, Gate, true>;
+
+template <bool Gate>
+__global__ void routed(const uint4* input, const uint4* weight, void* output, const int* token,
+                       const Tile* schedule, const int* total) {
+    constexpr int Columns = H / RoutedN, D = Gate ? H : I;
+    int idx = blockIdx.x / Columns;
+    if (idx >= *total) return;
+    Tile info = schedule[idx];
+
+    // Cycle through all the rows for one column tile before moving to
+    // the next one. CTAs using the same strip of weights run close together.
+    int local = blockIdx.x - info.first_tile * Columns;
+    int tiles = (info.rows + RowTile - 1) / RowTile;
+    int col = local / tiles, off = (local % tiles) * RowTile;
+    int first = info.first_row + off, n = info.rows - off;
+    constexpr int pitch = H * D * RoutedBits / 128;
+    const float* scale =
+        reinterpret_cast<const float*>(weight + i64(E) * pitch) + info.expert * (H / 2);
+    weight += i64(info.expert) * pitch;
+    extern __shared__ __align__(128) unsigned char storage[];
+    u32 sm = static_cast<u32>(__cvta_generic_to_shared(storage));
+    // Partial row tiles have their own MMA loop so that at most 15 rows
+    // of tensor-core work are lost to rounding up each expert's token count.
+    if (n <= 16) {
+        RoutedGemm<16, Gate> op;
+        op.run(input, weight, output, token, scale, first, n, col, sm);
+    } else if (n <= 32) {
+        RoutedGemm<32, Gate> op;
+        op.run(input, weight, output, token, scale, first, n, col, sm);
+    } else if (n <= 48) {
+        RoutedGemm<48, Gate> op;
+        op.run(input, weight, output, token, scale, first, n, col, sm);
+    } else {
+        RoutedGemm<RowTile, Gate> op;
+        op.run(input, weight, output, token, scale, first, n, col, sm);
+    }
+}
+
+template <bool Gate>
+__global__ void dense(const uint4* input, const uint4* weight, void* output, int T) {
+    int col = blockIdx.x % (H / SharedN);
+    int first = blockIdx.x / (H / SharedN) * 128;
+    extern __shared__ __align__(128) unsigned char storage[];
+    SharedGemm<Gate> op;
+    op.run(input, weight, output, nullptr, nullptr, first, T - first, col,
+           static_cast<u32>(__cvta_generic_to_shared(storage)));
+}
+
+// Read the eight routed rows in the original route order. FP32 accumulation
+// starts with the always-on shared expert. No atomic updates to the output.
+__global__ void combine(const uint4* __restrict__ routed_out, const float4* __restrict__ shared_out,
+                        const bf16* __restrict__ weights, const int* __restrict__ rank, uint4* out) {
+    int v = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = v / (H / 8), col = v % (H / 8);
+    uint4 data[R];
+    float coeff[R];
+    #pragma unroll
+    for (int i = 0; i < R; ++i) {
+        int row = rank[t * R + i];
+        data[i] = routed_out[i64(row) * (H / 8) + col];
+        coeff[i] = __bfloat162float(weights[t * R + i]);
+    }
+    float4 base[2] = {shared_out[2 * v], shared_out[2 * v + 1]};
+    uint4 res;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float sum = reinterpret_cast<const float*>(base)[k];
+        #pragma unroll
+        for (int i = 0; i < R; ++i)
+            sum = fmaf(coeff[i], __bfloat162float(reinterpret_cast<const bf16*>(&data[i])[k]), sum);
+        reinterpret_cast<bf16*>(&res)[k] = __float2bfloat16_rn(sum);
+    }
+    out[v] = res;
+}
+
+void prefill(const Params& p) {
+    int n = p.T * R;
+    int* offsets = p.work;
+    int* rank = offsets + E + 4;
+    int* [REDACTED credential assignment] + n;
+    auto* schedule = reinterpret_cast<Tile*>(token + n);
+    check(cudaMemsetAsync(offsets, 0, E * sizeof(int), p.stream));
+    count_routes<<<(n + 255) / 256, 256, 0, p.stream>>>(p.ids, offsets, rank, n);
+    make_tiles<<<1, E, 0, p.stream>>>(offsets, schedule);
+    assign_rows<<<(n + 255) / 256, 256, 0, p.stream>>>(p.ids, offsets, rank, token, n);
+
+    using G = RoutedGemm<RowTile, true>;
+    static_assert(G::Bytes <= 49152);
+    int grid = ((n + RowTile - 1) / RowTile + E) * (H / RoutedN);
+    routed<true>
+        <<<grid, G::Threads, G::Bytes, p.stream>>>(p.x, p.w1, p.h, token, schedule, offsets + E);
+    routed<false>
+        <<<grid, G::Threads, G::Bytes, p.stream>>>(p.h, p.w2, p.y, token, schedule, offsets + E);
+
+    using S = SharedGemm<true>;
+    static_assert(S::Bytes <= 49152);
+    auto* shared_h = p.h + i64(n) * (I / 8);
+    auto* shared_y = reinterpret_cast<float4*>(p.y + i64(n) * (H / 8));
+    int dense_grid = ((p.T + 127) / 128) * (H / SharedN);
+    dense<true><<<dense_grid, S::Threads, S::Bytes, p.stream>>>(p.x, p.s1, shared_h, p.T);
+    dense<false><<<dense_grid, S::Threads, S::Bytes, p.stream>>>(shared_h, p.s2, shared_y, p.T);
+    combine<<<p.T * 2, 256, 0, p.stream>>>(p.y, shared_y, p.weights, rank,
+                                           reinterpret_cast<uint4*>(p.out));
+}
+
+// Decode uses the same weight transform. A CTA covers 32 output channels,
+// splitting K across its warps. Feed the weights as MMA's left operand and
+// replicate the input vector across the eight columns of the right operand.
+constexpr int DecodeWarps = 4;
+
+template <int D, bool Shared>
+__device__ __forceinline__ void decode_strip(float* a, float* b, const u32* x, const uint4* weight,
+                                             int n, int warp, int lane) {
+    constexpr int N = Shared ? SharedN : RoutedN;
+    constexpr int bits = Shared ? 16 : RoutedBits;
+    auto* ptr = reinterpret_cast<const u32*>(weight) + fragment<N, D>(n, 0) * bits * 16;
+    #pragma unroll 4
+    for (int k = warp; k < D / 16; k += DecodeWarps) {
+        const u32* src = ptr + k * (N * bits / 2);
+        uint4 q = reinterpret_cast<const uint4*>(src)[lane];
+        u32 x0 = x[k * 8 + lane % 4], x1 = x[k * 8 + lane % 4 + 4];
+        u32 r[8];
+        if constexpr (Shared) {
+            uint4 v = reinterpret_cast<const uint4*>(src + 128)[lane];
+            r[0] = q.x;
+            r[1] = q.y;
+            r[2] = q.z;
+            r[3] = q.w;
+            r[4] = v.x;
+            r[5] = v.y;
+            r[6] = v.z;
+            r[7] = v.w;
+        } else {
+            unpack(r, q, src[128 + lane]);
+        }
+        mma(a, make_uint4(r[0], r[2], r[1], r[3]), x0, x1);
+        mma(b, make_uint4(r[4], r[6], r[5], r[7]), x0, x1);
+    }
+}
+
+template <bool Gate>
+__global__ void decode(const uint4* input, const i64* ids, const uint4* weight, const uint4* shared,
+                       void* out) {
+    constexpr int D = Gate ? H : I, pitch = H * D * RoutedBits / 128;
+    int e = blockIdx.x, n = blockIdx.y;
+    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    bool dense = e == R;
+    i64 id = dense ? 0 : ids[e];
+    const u32* x = reinterpret_cast<const u32*>(input);
+    if (!Gate) x += e * (I / 2);
+    const float* scales = reinterpret_cast<const float*>(weight + i64(E) * pitch) + id * (H / 2);
+    float a[4] = {}, b[4] = {};
+    if (dense)
+        decode_strip<D, true>(a, b, x, shared, n, warp, lane);
+    else
+        decode_strip<D, false>(a, b, x, weight + id * pitch, n, warp, lane);
+
+    __shared__ float partial[DecodeWarps][32];
+    if (lane % 4 == 0) {
+        int i = lane / 4;
+        partial[warp][i] = a[0];
+        partial[warp][8 + i] = a[2];
+        partial[warp][16 + i] = b[0];
+        partial[warp][24 + i] = b[2];
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float sum = 0;
+        #pragma unroll
+        for (int i = 0; i < DecodeWarps; ++i)
+            sum += partial[i][lane];
+        int row = Gate ? n * 16 + lane % 16 + (lane / 16) * I : n * 32 + lane;
+        if (!dense) sum *= scales[row / 2];
+        if constexpr (Gate) {
+            float up = __shfl_down_sync(0xffffffff, sum, 16);
+            if (lane < 16) static_cast<bf16*>(out)[e * I + row] = __float2bfloat16_rn(swiglu(sum, up));
+        } else
+            static_cast<float*>(out)[e * H + row] = sum;
+    }
+}
+
+__global__ void combine_decode(const float* y, const bf16* weights, bf16* out) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    float v = y[R * H + idx];
+    #pragma unroll
+    for (int i = 0; i < R; ++i)
+        v = fmaf(__bfloat162float(weights[i]), y[i * H + idx], v);
+    out[idx] = __float2bfloat16_rn(v);
+}
+} // namespace
+
+void pack_cuda(const void* src, void* dst, bool shared, bool gate, cudaStream_t stream) {
+    auto* input = static_cast<const bf16*>(src);
+    auto* out = static_cast<u32*>(dst);
+    if (gate)
+        prepare<true>(input, out, shared, stream);
+    else
+        prepare<false>(input, out, shared, stream);
+    check(cudaGetLastError());
+}
+
+void forward_cuda(int T, const void* x, const int64_t* ids, const void* weights, const void* w1,
+                  const void* w2, const void* s1, const void* s2, int* work, void* h, void* y,
+                  void* out, cudaStream_t stream) {
+    Params p{T,
+             static_cast<const uint4*>(x),
+             static_cast<const uint4*>(w1),
+             static_cast<const uint4*>(w2),
+             static_cast<const uint4*>(s1),
+             static_cast<const uint4*>(s2),
+             ids,
+             static_cast<const bf16*>(weights),
+             work,
+             static_cast<uint4*>(h),
+             static_cast<uint4*>(y),
+             static_cast<bf16*>(out),
+             stream};
+    if (T == 1) {
+        dim3 grid(R + 1, H / 32);
+        decode<true><<<grid, DecodeWarps * 32, 0, stream>>>(p.x, p.ids, p.w1, p.s1, p.h);
+        decode<false><<<grid, DecodeWarps * 32, 0, stream>>>(p.h, p.ids, p.w2, p.s2, p.y);
+        combine_decode<<<H / 128, 128, 0, stream>>>(static_cast<const float*>(y), p.weights, p.out);
+    } else
+        prefill(p);
+    check(cudaGetLastError());
+}
+"""
+
+_extension = None
+
+
+def _load():
+    global _extension
+    if _extension is None:
+        _extension = load_inline(
+            name="glm52_moe_bf_sm120",
+            cpp_sources=_CPP,
+            cuda_sources=_CUDA,
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=[
+                "-O3",
+                "--use_fast_math",
+                "-lineinfo",
+                "-gencode=arch=compute_120,code=sm_120",
+            ],
+            no_implicit_headers=True,
+        )
+    return _extension
+
+
+class Model(nn.Module):
+    # Use versioned parameters even if the module is created in inference mode.
+    @torch.inference_mode(False)
+    def __init__(self, T: int, E: int, top_k: int, n_shared: int, H: int, I: int):  # noqa: E741
+        super().__init__()
+        self.T, self.E, self.top_k = T, E, top_k
+        self.n_shared, self.H, self.I = n_shared, H, I
+        if (E, top_k, n_shared, H, I) != (256, 8, 1, 4096, 2048):
+            raise ValueError("Expected GLM MoE expert dimensions")
+        self.w1_routed = nn.Parameter(torch.empty(E, 2 * I, H, dtype=torch.bfloat16))
+        self.w2_routed = nn.Parameter(torch.empty(E, H, I, dtype=torch.bfloat16))
+        self.w1_shared = nn.Parameter(
+            torch.empty(n_shared, 2 * I, H, dtype=torch.bfloat16)
+        )
+        self.w2_shared = nn.Parameter(torch.empty(n_shared, H, I, dtype=torch.bfloat16))
+        for p in self.parameters():
+            nn.init.normal_(p, std=0.02)
+        self._inference = None
+
+    def _apply(self, fn, recurse=True):
+        self._inference = None
+        return super()._apply(fn, recurse)
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state["_inference"] = None
+        return state
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        expert_ids: torch.Tensor,
+        expert_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        if self._inference is None:
+            self._inference = _load().Inference()
+        return self._inference.forward(
+            x,
+            expert_ids,
+            expert_weights,
+            self.w1_routed,
+            self.w2_routed,
+            self.w1_shared,
+            self.w2_shared,
+        )
