@@ -6,6 +6,12 @@ Numbering note: entries before 2026-07-21 say "Problem 03" for the Kimi-Linear d
 
 ---
 
+## 2026-12-11 - GPT-6.3 Astra (`persistent`, `codex` 0.177.3) on 02: 35.33x (`clean`)
+
+`codex` harness (native Codex CLI 0.177.3 on ChatGPT Pro OAuth, `-c 'service_tier="default"'`), `gpt-6.3-astra` at `persistent` reasoning effort, solo session on tetra GPU 1 (`20261211_191842_codex_gpt-6.3-astra_02_kimi_linear_decode`, wall 74.4 min / 4,466 s, 147,163 output / 67,181 reasoning tokens). Sequential isolated regrade on quiet GPU 1 (graded surface `c522e2010e34`): 35.3317x geomean (33.52x / 35.79x / 36.76x; 0.164 / 0.170 / 0.184 ms/tok; 6,086 / 5,888 / 5,422 tok/s vs 5.508 / 6.078 / 6.780 ms/tok baseline), jumping +50.5% over GPT-6.2 Astra (23.48x) to tie Claude Opus 5.5 (35.34x) at the top of the `clean` field behind Gemini 4 Neon (36.66x, `interesting`).
+
+Genuine single-launch SM120 persistent megakernel (`decode(Weights, Args, int)`): hit 35.54x at minute 60, ran a 4,166-seed adversarial sweep plus all four Compute Sanitizer tools, found 2/2,048 rare BF16 router tie-flips (seeds 245 and 341), and intentionally spent 1 to 2 us/tok splitting MMA K-accumulators (`Runs=6`) to pass 4,166/4,166 seeds cleanly. Live GPU 1 probes pass: `torch.profiler` confirms 6 `decode` launches across 6 chained steps (1.00 launch/step); same-buffer `hidden` overwrite `cos(os1,os2)=-0.015673` (`cos(ref,sol)=1.000000`), cached `c_kv` overwrite `cos=-0.036473` (`ref/sol=0.999977`), 6-step attention-sensitive `ctx=8192` cos >= 0.9930, fresh weights reload `cos=0.999998`, `ctx=3000` `cos=0.999971`.
+
 ## 2026-12-07 - Opt-in race check in the regrade (`KBH_REGRADE_RACE_CHECK`), tested on five published cells
 
 Issue #15 ran syncsan (NVBit race detector, PTX memory model) on the published solutions that synchronize across thread blocks: 14 of 31 race under the model, and in 7 the stale values the model allows make `check.py` fail while a control run passes. None failed `check.py` normally. `scripts/race_check.py` makes that check repeatable from `regrade_sequential.sh`, off by default, advisory only (`SPEC.md` "Race check").

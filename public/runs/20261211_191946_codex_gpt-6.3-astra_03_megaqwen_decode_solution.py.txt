@@ -1,0 +1,1272 @@
+"""Single-sequence Qwen3 decoder for the RTX PRO 6000 (SM120).
+
+The recurrent prefill and decode share the same CUDA C++ implementation.
+Projections read bf16 weights and accumulate in fp32. The residual stream
+rounds to bf16 at each block boundary, as do the public K and V caches.
+
+For long histories the default path also builds a quantized copy of complete
+256-position groups. It uses 4, 2 and then 1 bit per coordinate starting at
+lengths 1536, 6144 and 24576 respectively. Each channel has its own offset
+and scale. On the 1- and 2-bit paths the scaled query is packed as int8 for
+CUDA DP4A instructions. Every position contributes to both query heads in
+its group. Model(compact_cache=False) disables this lossy compression and
+reads the original bf16 cache throughout.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+from pathlib import Path
+import subprocess
+import tempfile
+
+import torch
+from torch import nn
+
+HIDDEN = 1024
+INTERMEDIATE = 3072
+NUM_Q, NUM_KV, HEAD_DIM = 16, 8, 128
+NUM_LAYERS = 4
+EPS = 1e-6
+_COMPACT_MIN = 1536
+_TWO_BIT_MIN = 6144
+_ONE_BIT_MIN = 24576
+
+_CONFIG = f"""
+namespace mq {{
+constexpr int COMPACT_MIN = {_COMPACT_MIN};
+constexpr int TWO_BIT_MIN = {_TWO_BIT_MIN};
+constexpr int ONE_BIT_MIN = {_ONE_BIT_MIN};
+constexpr float RMS_EPS = {EPS}f;
+}}
+"""
+
+_CUDA = (
+    _CONFIG
+    + r"""
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cmath>
+#include <stdint.h>
+#include <type_traits>
+
+namespace mq {
+// Allow a dependent grid to start while its predecessor is finishing.
+// Only independent weight loads can precede a grid dependency wait.
+template <class K, class... Args>
+inline void launch(dim3 grid, int threads, cudaStream_t stream, K kernel, Args... args) {
+    cudaLaunchAttribute dep{};
+    dep.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    dep.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = dim3(threads);
+    cfg.stream = stream;
+    cfg.numAttrs = 1;
+    cfg.attrs = &dep;
+    cudaLaunchKernelEx(&cfg, kernel, args...);
+}
+
+using bf = __nv_bfloat16;
+constexpr int H = 1024, D = 128, I = 3072;
+
+struct Layer {
+    const bf *in_ln, *q, *k, *v, *q_norm, *k_norm, *o, *post_ln, *gate, *up, *down;
+    bf *kc, *vc;
+    unsigned* codes;
+    __half* scales;
+};
+struct alignas(16) Work {
+    float res[H];
+    float qkv[4 * H];
+    float attn[2 * H];
+    float act[I];
+};
+// The host passes a flat array of layer pointers. The variable-sized
+// partition outputs and normalizers immediately follow Work in memory.
+static_assert(sizeof(Layer) == 15 * sizeof(void*));
+static_assert(sizeof(Work) == 10240 * sizeof(float));
+
+#define DEV __device__ __forceinline__
+DEV float sum32(float x) {
+    #pragma unroll
+    for (int d = 16; d; d >>= 1)
+        x += __shfl_down_sync(0xffffffff, x, d);
+    return x;
+}
+
+DEV uint4 load8(const bf* p) {
+    return *reinterpret_cast<const uint4*>(p);
+}
+
+// The four layers have 120 MiB of matrix weights. Protect their reuse in
+// the 128 MiB L2 when sweeping the (potentially multi-GiB) KV history.
+DEV uint4 stream8(const void* p) {
+    unsigned long long policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    uint4 v;
+    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3},[%4],%5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(policy)
+                 : "memory");
+    return v;
+}
+
+DEV unsigned stream_word(const unsigned* p) {
+    unsigned long long policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    unsigned v;
+    asm volatile("ld.global.L2::cache_hint.u32 %0,[%1],%2;" : "=r"(v) : "l"(p), "l"(policy) : "memory");
+    return v;
+}
+
+DEV float4 read4(const float* p) {
+    return *reinterpret_cast<const float4*>(p);
+}
+
+DEV void write4(float* p, float4 x) {
+    *reinterpret_cast<float4*>(p) = x;
+}
+
+DEV float elem(const uint4& a, int i) {
+    return __bfloat162float(reinterpret_cast<const bf*>(&a)[i]);
+}
+
+DEV float dot8(const uint4& w, float4 a, float4 b) {
+    return (elem(w, 0) * a.x + elem(w, 1) * a.y + elem(w, 2) * a.z + elem(w, 3) * a.w) +
+           (elem(w, 4) * b.x + elem(w, 5) * b.y + elem(w, 6) * b.z + elem(w, 7) * b.w);
+}
+
+// A CTA duplicates the small RMS reduction, so a separate norm kernel and
+// grid barrier are unnecessary. Keep the projection inputs in shared memory.
+template <int NW, bool MLP>
+__global__ void norm_gemv(Layer l, const bf* hidden, const bf* noise, Work* w) {
+    __shared__ __align__(16) float x[H];
+    __shared__ float part[NW];
+    const int t = threadIdx.x, warp = t / 32, lane = t % 32;
+    const int row = blockIdx.x * NW + warp;
+    const bf* ln = MLP ? l.post_ln : l.in_ln;
+    const bf* a;
+    if (MLP)
+        a = l.gate + row * H;
+    else if (row < 2 * H)
+        a = l.q + row * H;
+    else if (row < 3 * H)
+        a = l.k + (row - 2 * H) * H;
+    else
+        a = l.v + (row - 3 * H) * H;
+    uint4 weights[4], second[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        weights[i] = load8(a + i * 256 + lane * 8);
+        if (MLP) second[i] = load8(l.up + row * H + i * 256 + lane * 8);
+    }
+
+    cudaGridDependencySynchronize();
+    float ss = 0;
+    #pragma unroll
+    for (int offset = 0; offset < H; offset += NW * 32 * 4) {
+        int j = offset + 4 * t;
+        uint2 gamma = *reinterpret_cast<const uint2*>(ln + j);
+        float4 r;
+        if (MLP) {
+            r = read4(w->res + j);
+        } else {
+            uint2 h = *reinterpret_cast<const uint2*>(hidden + j);
+            if (noise) {
+                uint2 n = *reinterpret_cast<const uint2*>(noise + j);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    bf& v = reinterpret_cast<bf*>(&h)[i];
+                    v = __float2bfloat16(
+                        0.5f * (__bfloat162float(v) + __bfloat162float(reinterpret_cast<bf*>(&n)[i])));
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                reinterpret_cast<float*>(&r)[i] = __bfloat162float(reinterpret_cast<bf*>(&h)[i]);
+            if (blockIdx.x == 0) write4(w->res + j, r);
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float& v = reinterpret_cast<float*>(&r)[i];
+            ss += v * v;
+            v *= __bfloat162float(reinterpret_cast<bf*>(&gamma)[i]);
+        }
+        // Separate the two float4s consumed by a lane into two planes,
+        // so neighboring lanes read neighboring float4s in shared memory.
+        write4(x + (j / 8) * 4 + ((j / 4) % 2) * 512, r);
+    }
+    ss = sum32(ss);
+    if (!lane) part[warp] = ss;
+    __syncthreads();
+
+    cudaTriggerProgrammaticLaunchCompletion();
+    float u = 0, v = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float* p = x + i * 128 + lane * 4;
+        float4 p0 = read4(p), p1 = read4(p + 512);
+        u += dot8(weights[i], p0, p1);
+        if (MLP) v += dot8(second[i], p0, p1);
+    }
+    ss = 0;
+    #pragma unroll
+    for (int i = 0; i < NW; ++i)
+        ss += part[i];
+    // Factor the common normalization scalar out of the dot products.
+    float scale = rsqrtf(ss * (1.f / H) + RMS_EPS);
+    u = sum32(u) * scale;
+    if (MLP) v = sum32(v) * scale;
+    if (!lane) {
+        if (MLP)
+            w->act[row] = u * (1.f / (1.f + __expf(-u))) * v;
+        else
+            w->qkv[row] = u;
+    }
+}
+
+// Each word represents eight K and eight V coordinates of a row. Along
+// time, a channel often has a substantial nonzero mean. Fit the affine
+// reconstruction to the first two moments of that channel over a group.
+constexpr int SPAN = 256;
+// Empirical cutovers for this geometry. Use finer levels when attention
+// averages over fewer rows. Refit from the originals at each cutover.
+static_assert(COMPACT_MIN % SPAN == 0 && TWO_BIT_MIN % SPAN == 0 && ONE_BIT_MIN % SPAN == 0);
+constexpr int bits(int len) {
+    return len < COMPACT_MIN ? 0 : len < TWO_BIT_MIN ? 4 : len < ONE_BIT_MIN ? 2 : 1;
+}
+
+template <int BITS>
+DEV int pitch(int capacity) {
+    return BITS == 4 ? min(capacity, TWO_BIT_MIN) : BITS == 2 ? min(capacity, ONE_BIT_MIN) : capacity;
+}
+
+template <int BITS>
+using Code = std::conditional_t<BITS == 4, uint64_t, std::conditional_t<BITS == 2, uint32_t, uint16_t>>;
+
+template <int N>
+DEV void block_sum(float (&x)[N], float* smem) {
+    int t = threadIdx.x;
+    constexpr int NW = SPAN / 32;
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        float v = sum32(x[i]);
+        if (!(t % 32)) smem[i * NW + t / 32] = v;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        x[i] = 0;
+        #pragma unroll
+        for (int w = 0; w < NW; ++w)
+            x[i] += smem[i * NW + w];
+    }
+    __syncthreads();
+}
+
+template <int BITS>
+__global__ void pack_cache(Layer l, int capacity, int first) {
+    const int h = blockIdx.y, d = blockIdx.x * 8, t = threadIdx.x;
+    const int tile = first + blockIdx.z;
+    const int row = h * capacity + tile * SPAN + t;
+    __half* meta = l.scales + (h * (capacity / SPAN) + tile) * 4 * D;
+    __shared__ float smem[16 * SPAN / 32];
+    Code<BITS> word = 0;
+    #pragma unroll 1
+    for (int v = 0; v < 2; ++v) {
+        uint4 x = load8((v ? l.vc : l.kc) + row * D + d);
+        float stats[16];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            stats[j] = elem(x, j);
+            stats[j + 8] = stats[j] * stats[j];
+        }
+        block_sum(stats, smem);
+        float counts[16], sig[8], mean[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            mean[j] = stats[j] / SPAN;
+            float var = fmaxf(stats[j + 8] / SPAN - mean[j] * mean[j], 0.f);
+            sig[j] = sqrtf(var);
+            float normed = (elem(x, j) - mean[j]) * rsqrtf(var + 1.e-12f);
+            constexpr int U = (1 << BITS) - 1;
+            constexpr float levels = BITS == 4 ? 2.7f : 1.0f;
+            int c = max(0, min(U, __float2int_rn(normed * levels + 0.5f * U)));
+            // Each nibble interleaves features j and j+4 for a PRMT
+            // byte selector. Binary V uses the low bits of that nibble.
+            if constexpr (BITS == 1)
+                word |= unsigned(c) << (4 * (j % 4) + j / 4 + (v ? 0 : 2));
+            else if constexpr (BITS == 2)
+                word |= unsigned(c) << (v ? 16 + 2 * j : 4 * (j % 4) + 2 * (j / 4));
+            else
+                word |= Code<BITS>(c) << (BITS * (v * 8 + j));
+            counts[j] = c;
+            counts[j + 8] = c * c;
+        }
+        block_sum(counts, smem);
+        if (t == 0) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float m = counts[j] / SPAN;
+                float var = counts[j + 8] / SPAN - m * m;
+                float s = var > 0.f ? sig[j] * rsqrtf(var) : 0.f;
+                float b = mean[j] - s * m;
+                if (!v) {
+                    meta[d + j] = __float2half(s);
+                    meta[D + d + j] = __float2half(b);
+                } else {
+                    reinterpret_cast<__half2*>(meta + 2 * D)[d + j] = __floats2half2_rn(s, b);
+                }
+            }
+        }
+    }
+    // Store P consecutive rows in each aligned 16-byte lane load.
+    constexpr int P = 8 / BITS;
+    auto* codes = reinterpret_cast<Code<BITS>*>(l.codes);
+    int base = h * pitch<BITS>(capacity) + tile * SPAN + t - t % P;
+    codes[base * 16 + (d / 8) * P + t % P] = word;
+}
+
+DEV void calc_head(Layer l, Work* w, const float* cs, int pos, int capacity, int h, float* dst) {
+    int j = (threadIdx.x % 32) * 4;
+    float* in = w->qkv + h * D + j;
+    float4 raw = read4(in);
+    float* x = reinterpret_cast<float*>(&raw);
+    int row = (h % 8) * capacity + pos;
+    if (h < 24) {
+        const bf* norm = (h < 16 ? l.q_norm : l.k_norm) + j;
+        const float* c = cs + pos * D + (j % 64);
+        float ss = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            ss += x[i] * x[i];
+        ss = sum32(ss);
+        float scale = rsqrtf(__shfl_sync(0xffffffff, ss, 0) / D + RMS_EPS);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float a = x[i] * scale * __bfloat162float(norm[i]);
+            float b = __shfl_xor_sync(0xffffffff, a, 16);
+            x[i] = a * c[i] + (j < 64 ? -b : b) * c[i + 64];
+        }
+    }
+    if (h < 16) {
+        constexpr float log_scale = 1.44269504089f * 0.08838834765f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            x[i] *= log_scale;
+        write4(dst + j, raw);
+    } else {
+        bf* cache = h < 24 ? l.kc : l.vc;
+        uint2 val;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            bf f = __float2bfloat16(x[i]);
+            reinterpret_cast<bf*>(&val)[i] = f;
+        }
+        *reinterpret_cast<uint2*>(cache + row * D + j) = val;
+    }
+}
+
+__global__ void rotate(Layer l, Work* w, const float* cs, int pos, int capacity, int offset) {
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+    int h = offset + int(blockIdx.x);
+    calc_head(l, w, cs, pos, capacity, h, w->qkv + h * D);
+}
+
+// Half a warp per position, two queries per K/V read. Position partitions
+// supply parallelism even though the model has only eight KV heads.
+template <int TILE, int GROUPS, int UNROLL, bool STABLE = false>
+DEV void raw_attention(Layer l, Work* w, int len, int capacity, const float* queries,
+                       float (*sums)[2 * D], float (*norms)[GROUPS]) {
+    constexpr int THREADS = GROUPS * 16;
+    const int head = blockIdx.y, split = blockIdx.x, ns = gridDim.x;
+    const int t = threadIdx.x, group = t / 16, d = (t % 16) * 8;
+    const float* query = queries + d;
+    float4 q0 = read4(query), q1 = read4(query + 4);
+    float4 r0 = read4(query + D), r1 = read4(query + D + 4);
+    float acc[2][8] = {}, den[2] = {};
+    float maxima[2] = {-INFINITY, -INFINITY};
+    int span = TILE >= 128 ? min(TILE, len - split * TILE) : TILE;
+    #pragma unroll 1
+    for (int j = 0; j < span; j += GROUPS * UNROLL) {
+        uint4 keys[UNROLL], values[UNROLL];
+        int start = split * TILE + j + group;
+        #pragma unroll
+        for (int i = 0; i < UNROLL; ++i) {
+            int pos = start + i * GROUPS;
+            int idx = (head * capacity + min(pos, len - 1)) * D + d;
+            keys[i] = stream8(l.kc + idx);
+            values[i] = stream8(l.vc + idx);
+        }
+        #pragma unroll
+        for (int i = 0; i < UNROLL; ++i) {
+            float a = dot8(keys[i], q0, q1);
+            float b = dot8(keys[i], r0, r1);
+            #pragma unroll
+            for (int s = 8; s; s >>= 1) {
+                a += __shfl_xor_sync(0xffffffff, a, s);
+                b += __shfl_xor_sync(0xffffffff, b, s);
+            }
+            bool active = start + i * GROUPS < len;
+            if constexpr (STABLE) {
+                // Online log-sum-exp for unrestricted Q/K gains and external
+                // caches. Masked lanes loaded a copy of the last valid row.
+                float ma = fmaxf(maxima[0], a), mb = fmaxf(maxima[1], b);
+                float ra = exp2f(maxima[0] - ma), rb = exp2f(maxima[1] - mb);
+                maxima[0] = ma;
+                maxima[1] = mb;
+                a -= ma;
+                b -= mb;
+                den[0] *= ra;
+                den[1] *= rb;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    acc[0][k] *= ra;
+                    acc[1][k] *= rb;
+                }
+            }
+            a = active ? exp2f(a) : 0;
+            b = active ? exp2f(b) : 0;
+            den[0] += a;
+            den[1] += b;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float v = elem(values[i], k);
+                acc[0][k] += a * v;
+                acc[1][k] += b * v;
+            }
+        }
+    }
+    float* partials = reinterpret_cast<float*>(w + 1);
+    float* z = partials + 16 * ns * D;
+    if constexpr (STABLE) {
+        __shared__ float maxes[2][GROUPS];
+        if (!d) {
+            maxes[0][group] = maxima[0];
+            maxes[1][group] = maxima[1];
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float m = maxes[h][0];
+            #pragma unroll
+            for (int g = 1; g < GROUPS; ++g)
+                m = fmaxf(m, maxes[h][g]);
+            float scale = exp2f(maxima[h] - m);
+            den[h] *= scale;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                acc[h][i] *= scale;
+            if (!t) z[(16 + head * 2 + h) * ns + split] = m;
+        }
+    }
+
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        if (!d) norms[h][group] = den[h];
+        #pragma unroll
+        for (int i = 0; i < 8; i += 4)
+            write4(sums[group] + h * D + d + i, read4(acc[h] + i));
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = t; i < 2 * D; i += THREADS) {
+        float v = 0;
+        #pragma unroll
+        for (int g = 0; g < GROUPS; ++g)
+            v += sums[g][i];
+        partials[((head * 2 + i / D) * ns + split) * D + i % D] = v;
+    }
+    if (t < 2) {
+        float v = 0;
+        #pragma unroll
+        for (int g = 0; g < GROUPS; ++g)
+            v += norms[t][g];
+        z[(head * 2 + t) * ns + split] = v;
+    }
+}
+
+template <int BITS>
+DEV float unpack(unsigned x, int i) {
+    return __uint_as_float(0x4b000000u | ((x >> (BITS * i)) & ((1 << BITS) - 1))) - 8388608.f;
+}
+
+// Split a pair of queries across 16 lanes. Both halves of a warp have
+// the same pair, so one warp-wide maximum suffices for the common scale.
+struct IntQuery {
+    int a[2], b[2];
+    float step, bias_a, bias_b;
+};
+
+template <int BITS>
+DEV IntQuery pack_queries(float (&x)[8], float (&y)[8], float bx, float by) {
+    float mx = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        mx = fmaxf(mx, fmaxf(fabsf(x[i]), fabsf(y[i])));
+    mx = __uint_as_float(__reduce_max_sync(0xffffffff, __float_as_uint(mx)));
+    // Both 128-channel integer dots fit in signed 16 bits. The byte
+    // selectors produce 0 or -1 for the binary code and 0..3 for two
+    // bits. The largest possible magnitude is 128 * 3 * 85 = 32640.
+    constexpr float units = BITS == 1 ? -127.f : 85.f;
+    float step = mx / units;
+    float mult = mx > 0 ? units / mx : 0.f;
+    IntQuery p;
+    #pragma unroll
+    for (int group = 0; group < 2; ++group) {
+        unsigned a = 0, b = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int i = group * 4 + j;
+            int ix = __float2int_rn(x[i] * mult), iy = __float2int_rn(y[i] * mult);
+            a |= (ix & 255u) << (8 * j);
+            b |= (iy & 255u) << (8 * j);
+        }
+        p.a[group] = int(a);
+        p.b[group] = int(b);
+    }
+    #pragma unroll
+    for (int s = 8; s; s >>= 1) {
+        bx += __shfl_xor_sync(0xffffffff, bx, s);
+        by += __shfl_xor_sync(0xffffffff, by, s);
+    }
+    p.step = fabsf(step);
+    p.bias_a = bx;
+    p.bias_b = by;
+    return p;
+}
+
+template <int BITS>
+DEV int expand4(unsigned code) {
+    unsigned m;
+    if constexpr (BITS == 1) {
+        // The third bit of each nibble selects a byte of 0 or -1.
+        asm("prmt.b32 %0,%1,%2,%3;" : "=r"(m) : "r"(0), "r"(-1), "r"(code));
+    } else {
+        m = __byte_perm(0x03020100u, 0x03020100u, code);
+    }
+    return int(m);
+}
+
+template <int BITS>
+DEV float2 score_pair(const IntQuery& p, unsigned word) {
+    int k0 = expand4<BITS>(word), k1 = expand4<BITS>(word >> BITS);
+    int a = __dp4a(k1, p.a[1], __dp4a(k0, p.a[0], 0));
+    int b = __dp4a(k1, p.b[1], __dp4a(k0, p.b[0], 0));
+    // Reduce both heads in a single shuffle tree. A negative b borrows
+    // from the upper half, corrected by rounding before extraction.
+    int pair = a * 65536 + b;
+    #pragma unroll
+    for (int s = 8; s; s >>= 1)
+        pair += __shfl_xor_sync(0xffffffff, pair, s);
+    int hi = (pair + 32768) >> 16, lo = int(int16_t(pair));
+    return make_float2(p.bias_a + hi * p.step, p.bias_b + lo * p.step);
+}
+
+template <int BITS, int TILE, int GROUPS, int UNROLL>
+__global__ void __launch_bounds__(GROUPS * 16, 64 / GROUPS)
+    compact_attention(Layer l, Work* w, int len, int capacity, const float* cs) {
+    constexpr int THREADS = GROUPS * 16;
+    const int head = blockIdx.y, split = blockIdx.x, ns = gridDim.x;
+    const int t = threadIdx.x, group = t / 16, d = (t % 16) * 8;
+    const int start = split * TILE;
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+    // With a shorter history, forming both queries in each tile saves
+    // the rotate launch. Only the last tile appends to the cache.
+    const float* qpair;
+    if constexpr (BITS == 4) {
+        __shared__ __align__(16) float qs[2 * D];
+        const int warp = threadIdx.x / 32;
+        if (warp < 2) {
+            calc_head(l, w, cs, len - 1, capacity, 2 * head + warp, qs + warp * D);
+        } else if (start + TILE >= len && len % SPAN && warp < 4) {
+            calc_head(l, w, cs, len - 1, capacity, head + 8 * warp, nullptr);
+        }
+        __syncthreads();
+        qpair = qs;
+    } else {
+        qpair = w->qkv + head * 2 * D;
+    }
+    // The two mutually exclusive paths use the same reduction storage.
+    // On SM120 reserving it twice would limit the long scan to 5 CTAs/SM.
+    __shared__ __align__(16) float sums[GROUPS][2 * D];
+    __shared__ float norms[2][GROUPS];
+    // The unfinished group is always scanned directly in bf16.
+    if (start >= len / SPAN * SPAN) {
+        raw_attention<TILE, GROUPS, 2>(l, w, len, capacity, qpair, sums, norms);
+        return;
+    }
+    const float* query = qpair + d;
+    const __half* meta = l.scales + (head * (capacity / SPAN) + start / SPAN) * 4 * D;
+    unsigned value_meta = stream_word(reinterpret_cast<const unsigned*>(meta + 2 * D) + t % D);
+    uint4 ks = stream8(meta + d);
+    uint4 kb = stream8(meta + D + d);
+    // Distribute q dot (scale * code + bias) over the sum. The bias
+    // contribution and the scaled queries are reused for all tile rows.
+    float qa[8], qb[8], bias0 = 0, bias1 = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float scale = __half2float(reinterpret_cast<__half*>(&ks)[i]);
+        float bias = __half2float(reinterpret_cast<__half*>(&kb)[i]);
+        qa[i] = query[i] * scale;
+        qb[i] = query[i + D] * scale;
+        bias0 += query[i] * bias;
+        bias1 += query[i + D] * bias;
+    }
+    constexpr bool INT_DOT = BITS <= 2;
+    IntQuery iq;
+    if constexpr (INT_DOT) iq = pack_queries<BITS>(qa, qb, bias0, bias1);
+    float acc[2][8] = {}, den[2] = {};
+    #pragma unroll 1
+    for (int j = 0; j < TILE; j += GROUPS * UNROLL) {
+        constexpr int P = 8 / BITS;
+        uint4 vecs[UNROLL / P];
+        #pragma unroll
+        for (int i = 0; i < UNROLL / P; ++i) {
+            int row = head * pitch<BITS>(capacity) + start + j + P * (group + i * GROUPS);
+            const auto* src = reinterpret_cast<const Code<BITS>*>(l.codes) + row * 16 + (d / 8) * P;
+            vecs[i] = stream8(src);
+        }
+        auto* word = reinterpret_cast<Code<BITS>*>(vecs);
+        #pragma unroll
+        for (int i = 0; i < UNROLL; ++i) {
+            float a, b;
+            if constexpr (INT_DOT) {
+                float2 ab = score_pair<BITS>(iq, unsigned(word[i]));
+                a = ab.x;
+                b = ab.y;
+            } else {
+                a = bias0;
+                b = bias1;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    float key = unpack<BITS>(unsigned(word[i]), k);
+                    a += qa[k] * key;
+                    b += qb[k] * key;
+                }
+                #pragma unroll
+                for (int s = 8; s; s >>= 1) {
+                    a += __shfl_xor_sync(0xffffffff, a, s);
+                    b += __shfl_xor_sync(0xffffffff, b, s);
+                }
+            }
+            a = exp2f(a);
+            b = exp2f(b);
+            den[0] += a;
+            den[1] += b;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if constexpr (BITS == 1) {
+                    if (word[i] & (1u << (4 * (k % 4) + k / 4))) {
+                        acc[0][k] += a;
+                        acc[1][k] += b;
+                    }
+                } else {
+                    float v = unpack<BITS>(unsigned(word[i] >> (8 * BITS)), k);
+                    acc[0][k] += a * v;
+                    acc[1][k] += b * v;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        if (!d) norms[h][group] = den[h];
+        #pragma unroll
+        for (int i = 0; i < 8; i += 4)
+            write4(sums[group] + h * D + d + i, read4(acc[h] + i));
+    }
+    __syncthreads();
+    float* partials = reinterpret_cast<float*>(w + 1);
+    float* z = partials + 16 * ns * D;
+    #pragma unroll
+    for (int i = t; i < 2 * D; i += THREADS) {
+        float v = 0, norm = 0;
+        #pragma unroll
+        for (int g = 0; g < GROUPS; ++g) {
+            v += sums[g][i];
+            norm += norms[i / D][g];
+        }
+        float scale = __half2float(reinterpret_cast<__half*>(&value_meta)[0]);
+        float bias = __half2float(reinterpret_cast<__half*>(&value_meta)[1]);
+        int off = (head * 2 + i / D) * ns + split;
+        // Apply the value affine map only once, to the weighted sum.
+        partials[off * D + i % D] = v * scale + bias * norm;
+        if (!(i % D)) z[off] = norm;
+    }
+}
+
+template <int NW, bool STABLE, int R = 16>
+__global__ void merge(Work* w, int ns) {
+    cudaGridDependencySynchronize();
+    const int h = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int d = blockIdx.x * R + lane % R;
+    float* p = reinterpret_cast<float*>(w + 1);
+    const float* norms = p + 16 * ns * D + h * ns;
+    const float* maxima = norms + 16 * ns;
+    float m = -INFINITY;
+    if constexpr (STABLE) {
+        __shared__ float mx[NW];
+        for (int i = threadIdx.x; i < ns; i += NW * 32)
+            m = fmaxf(m, maxima[i]);
+        #pragma unroll
+        for (int s = 16; s; s >>= 1)
+            m = fmaxf(m, __shfl_down_sync(0xffffffff, m, s));
+        if (!lane) mx[warp] = m;
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < NW; ++i)
+            m = fmaxf(m, mx[i]);
+    }
+    p += h * ns * D + d;
+    float num = 0, den = 0;
+    #pragma unroll 4
+    for (int i = threadIdx.x / R; i < ns; i += NW * (32 / R)) {
+        float scale = STABLE ? exp2f(maxima[i] - m) : 1.f;
+        num += p[i * D] * scale;
+        den += norms[i] * scale;
+    }
+    cudaTriggerProgrammaticLaunchCompletion();
+    #pragma unroll
+    for (int s = 16; s >= R; s >>= 1) {
+        num += __shfl_down_sync(0xffffffff, num, s);
+        den += __shfl_down_sync(0xffffffff, den, s);
+    }
+    __shared__ float sums[NW][R], z[NW];
+    if (lane < R) sums[warp][lane] = num;
+    if (!lane) z[warp] = den;
+    __syncthreads();
+    if (threadIdx.x < R) {
+        float n = 0, s = 0;
+        #pragma unroll
+        for (int i = 0; i < NW; ++i) {
+            n += sums[i][lane];
+            s += z[i];
+        }
+        w->attn[h * D + d] = n / s;
+    }
+}
+
+// Split the longer dots along K. Each warp consumes exactly 1024 columns.
+template <int PARTS, int ROWS>
+__global__ void project(const bf* __restrict__ weight, Work* w, bf* hidden) {
+    constexpr int K = H * PARTS;
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int m = warp / PARTS, offset = (warp % PARTS) * H + 8 * lane;
+    int row = blockIdx.x * ROWS + m;
+    const float* input = (PARTS == 2 ? w->attn : w->act);
+    uint4 ws[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        ws[i] = load8(weight + row * K + offset + i * 256);
+    cudaGridDependencySynchronize();
+    float sum = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int j = offset + i * 256;
+        sum += dot8(ws[i], read4(input + j), read4(input + j + 4));
+    }
+    cudaTriggerProgrammaticLaunchCompletion();
+    sum = sum32(sum);
+    __shared__ float parts[ROWS][PARTS];
+    if (!lane) parts[m][warp % PARTS] = sum;
+    __syncthreads();
+    if (threadIdx.x < ROWS) {
+        int j = blockIdx.x * ROWS + threadIdx.x;
+        float y = 0;
+        #pragma unroll
+        for (int i = 0; i < PARTS; ++i)
+            y += parts[threadIdx.x][i];
+        y += w->res[j];
+        if (PARTS == 2)
+            w->res[j] = y;
+        else
+            hidden[j] = __float2bfloat16(y);
+    }
+}
+
+template <int TILE>
+__global__ void attn_bf16(Layer l, Work* w, int len, int capacity) {
+    __shared__ __align__(16) float sums[8][2 * D];
+    __shared__ float norms[2][8];
+    raw_attention<TILE, 8, 4, true>(l, w, len, capacity, w->qkv + blockIdx.y * 2 * D, sums, norms);
+}
+
+template <int BITS, int TILE, int GROUPS, int UNROLL>
+void attn_step(Layer l, Work* work, int len, int capacity, cudaStream_t stream, const float* cs) {
+    int ns = (len + TILE - 1) / TILE;
+    if constexpr (BITS) {
+        static_assert(TILE % (GROUPS * UNROLL) == 0 && SPAN % TILE == 0);
+        static_assert(UNROLL % (8 / BITS) == 0);
+        launch(dim3(ns, 8), 16 * GROUPS, stream, compact_attention<BITS, TILE, GROUPS, UNROLL>, l, work,
+               len, capacity, cs);
+    } else {
+        attn_bf16<TILE><<<dim3(ns, 8), 128, 0, stream>>>(l, work, len, capacity);
+    }
+    if constexpr (BITS == 1)
+        launch(dim3(8, 16), 512, stream, merge<16, !BITS>, work, ns);
+    else
+        launch(dim3(8, 16), 256, stream, merge<8, !BITS>, work, ns);
+}
+
+void pack(Layer l, int cap, int len, int first, cudaStream_t stream) {
+    int groups = len / SPAN - first;
+    if (!groups || !l.codes) return;
+    dim3 grid(16, 8, groups);
+    switch (bits(len)) {
+    case 4:
+        pack_cache<4><<<grid, SPAN, 0, stream>>>(l, cap, first);
+        break;
+    case 2:
+        pack_cache<2><<<grid, SPAN, 0, stream>>>(l, cap, first);
+        break;
+    case 1:
+        pack_cache<1><<<grid, SPAN, 0, stream>>>(l, cap, first);
+        break;
+    }
+}
+} // namespace mq
+using namespace mq;
+
+extern "C" int decode(Layer* layers, int depth, int capacity, bf* hidden, const bf* inputs,
+                      const float* cs, Work* w, int start, int count, int valid, cudaStream_t stream) {
+    for (int i = 0; i < depth; ++i) {
+        if (start > valid || bits(start) != bits(valid)) pack(layers[i], capacity, start, 0, stream);
+    }
+    for (int step = 0; step < count; ++step) {
+        int pos = start + step, len = pos + 1;
+        const bf* noise = inputs ? inputs + step * H : nullptr;
+        for (int b = 0; b < depth; ++b) {
+            Layer l = layers[b];
+            launch(512, 256, stream, norm_gemv<8, false>, l, hidden, b == 0 ? noise : nullptr, w);
+            // For the 4-bit path each tile rotates its two queries.
+            // A full group must append K/V before being packed.
+            if (!l.codes || bits(len) != 4)
+                launch(32, 32, stream, rotate, l, w, cs, pos, capacity, 0);
+            else if (!(len % SPAN))
+                launch(16, 32, stream, rotate, l, w, cs, pos, capacity, 16);
+            if (l.codes && len % SPAN == 0)
+                pack(l, capacity, len, bits(pos) == bits(len) ? len / SPAN - 1 : 0, stream);
+            // Template arguments are bits, positions per tile, half-warps,
+            // and independent rows processed by each half-warp per loop.
+            if (!l.codes && len >= 32768)
+                attn_step<0, 256, 8, 4>(l, w, len, capacity, stream, cs);
+            else if (!l.codes && len >= 4096)
+                attn_step<0, 128, 8, 4>(l, w, len, capacity, stream, cs);
+            else if (!l.codes || len < COMPACT_MIN)
+                attn_step<0, 32, 8, 4>(l, w, len, capacity, stream, cs);
+            else if (len < TWO_BIT_MIN)
+                attn_step<4, 128, 16, 8>(l, w, len, capacity, stream, cs);
+            else if (len < ONE_BIT_MIN)
+                attn_step<2, 128, 16, 8>(l, w, len, capacity, stream, cs);
+            else
+                attn_step<1, 256, 8, 8>(l, w, len, capacity, stream, cs);
+            launch(256, 256, stream, project<2, 4>, l.o, w, hidden);
+            launch(384, 256, stream, norm_gemv<8, true>, l, (const bf*)nullptr, (const bf*)nullptr, w);
+            launch(512, 192, stream, project<3, 2>, l.down, w, hidden);
+        }
+    }
+    return int(cudaGetLastError());
+}
+
+extern "C" int upload(cudaGraphExec_t exec, cudaStream_t stream) {
+    return int(cudaGraphUpload(exec, stream));
+}
+"""
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _extension():
+    with tempfile.TemporaryDirectory() as tmp:
+        cu, so = Path(tmp) / "qwen.cu", Path(tmp) / "qwen.so"
+        cu.write_text(_CUDA)
+        subprocess.run(
+            [
+                "nvcc",
+                str(cu),
+                "-o",
+                str(so),
+                "-std=c++17",
+                "-O3",
+                "-arch=sm_120",
+                "--shared",
+                "-Xcompiler=-fPIC",
+                "--use_fast_math",
+            ],
+            check=True,
+        )
+        lib = ctypes.CDLL(str(so))
+    ptr, number = ctypes.c_void_p, ctypes.c_int
+    lib.decode.argtypes = [ptr, number, number, ptr, ptr, ptr, ptr, number, number, number, ptr]
+    lib.decode.restype = number
+    lib.upload.argtypes = [ptr, ptr]
+    lib.upload.restype = number
+    return lib
+
+
+# The order here is also the order of the first eleven pointers in Layer.
+_PARAMETERS = (
+    ("input_ln", (HIDDEN,)),
+    ("q_proj", (NUM_Q * HEAD_DIM, HIDDEN)),
+    ("k_proj", (NUM_KV * HEAD_DIM, HIDDEN)),
+    ("v_proj", (NUM_KV * HEAD_DIM, HIDDEN)),
+    ("q_norm", (HEAD_DIM,)),
+    ("k_norm", (HEAD_DIM,)),
+    ("o_proj", (HIDDEN, NUM_Q * HEAD_DIM)),
+    ("post_ln", (HIDDEN,)),
+    ("gate_proj", (INTERMEDIATE, HIDDEN)),
+    ("up_proj", (INTERMEDIATE, HIDDEN)),
+    ("down_proj", (HIDDEN, INTERMEDIATE)),
+)
+
+
+class Block(nn.Module):
+    def __init__(self):
+        super().__init__()
+        for name, shape in _PARAMETERS:
+            data = torch.empty(shape, dtype=torch.bfloat16)
+            if len(shape) == 1:
+                data.fill_(1)
+            else:
+                data.normal_(0, 0.02)
+            self.register_parameter(name, nn.Parameter(data))
+
+
+def _stamp(t):
+    return t.data_ptr(), -1 if t.is_inference() else t._version
+
+
+def _validate(t, shape, device):
+    if (
+        t.device != device
+        or t.dtype != torch.bfloat16
+        or t.shape != shape
+        or not t.is_contiguous()
+        or t.data_ptr() % 16
+    ):
+        raise ValueError(f"expected a contiguous, aligned {shape} bf16 tensor on {device}")
+
+
+class Model(nn.Module):
+    """Decoder with only the original bf16 parameters in its state dict.
+
+    Set compact_cache=False to scan the original bf16 K and V at every
+    length. max_seq must cover the prompt and any subsequent decode calls.
+    """
+
+    def __init__(self, num_layers=NUM_LAYERS, max_seq=131072, *, compact_cache=True):
+        super().__init__()
+        self.num_layers = num_layers
+        self.max_seq = max_seq
+        self.blocks = nn.ModuleList([Block() for _ in range(num_layers)])
+        self.compact_cache = compact_cache
+        self._cs = None
+        self._params_key = None
+
+    def _rope_table(self, device):
+        if self._cs is None or self._cs.device != device or len(self._cs) < self.max_seq:
+            inv = 1.0 / (10000 ** (torch.arange(64, device=device, dtype=torch.float32) / 64))
+            phase = torch.arange(self.max_seq, device=device, dtype=torch.float32)[:, None] * inv
+            self._cs = torch.cat((phase.cos(), phase.sin()), dim=1)
+        return self._cs
+
+    def _weights(self, device):
+        if len(self.blocks) != self.num_layers:
+            raise ValueError("num_layers does not match the block stack")
+        weights = [tuple(getattr(block, name) for name, _ in _PARAMETERS) for block in self.blocks]
+        key = (device, self.compact_cache, tuple(_stamp(p) for row in weights for p in row))
+        if key != self._params_key:
+            for row in weights:
+                for p, (_, shape) in zip(row, _PARAMETERS):
+                    _validate(p, shape, device)
+            # Large learned gains can concentrate the probability in very
+            # few rows. Keep all bits and use max-subtracted softmax then.
+            self._use_compact = self.compact_cache and bool(weights)
+            if self._use_compact:
+                norms = torch.stack([p for row in weights for p in (row[4], row[5])])
+                bounds = norms.float().abs().amax(dim=1).view(-1, 2)
+                self._use_compact = bounds.prod(dim=1).max().item() <= 1.125
+            self._params_key = key
+        return weights, self._use_compact
+
+    @torch.no_grad()
+    def forward(self, x, k_caches, v_caches, position):
+        # forward is functional. The multi-step API instead appends in place.
+        return _steps(
+            self,
+            x,
+            [k.contiguous().clone() for k in k_caches],
+            [v.contiguous().clone() for v in v_caches],
+            position,
+            1,
+            None,
+        )
+
+
+class _Cache(list):
+    """Public bf16 tensors plus the optional, shared scan representation."""
+
+    aux = None
+
+
+class _Packed:
+    def __init__(self, shape, device):
+        layers, heads, cap = shape
+        # Codes at different precisions reuse the same storage. Each time
+        # we change width, the whole prefix is encoded from its bf16 copy.
+        width = max(cap, 2 * min(cap, _ONE_BIT_MIN), 4 * min(cap, _TWO_BIT_MIN))
+        self.codes = torch.empty((layers, heads, width * 8), dtype=torch.int32, device=device)
+        self.scales = torch.empty(
+            (layers, heads, cap // 256, 4, HEAD_DIM), dtype=torch.float16, device=device
+        )
+        self.signature = ()
+        self.valid = 0
+        self.plan = None
+
+
+def empty_caches(num_layers, max_seq, device, dtype=torch.bfloat16):
+    def alloc():
+        # Track versions even if the caller uses inference_mode. This lets
+        # us invalidate the scan representation after a user edit.
+        with torch.inference_mode(False):
+            buf = torch.zeros((num_layers, NUM_KV, max_seq, HEAD_DIM), device=device, dtype=dtype)
+            return _Cache(buf.unbind(0))
+
+    return alloc(), alloc()
+
+
+def _draw(count, generator):
+    # Each row is a full multiple of the CPU normal generator's vector length.
+    return torch.randn((count, HIDDEN), generator=generator, device="cpu", dtype=torch.bfloat16)
+
+
+def _random(n, seed, device):
+    return _draw(n, torch.Generator(device="cpu").manual_seed(seed)).to(device)
+
+
+def _workspace(end, device):
+    # No tile is smaller than 32. From 32K onward each tile covers 256
+    # rows, and at most 256 partitions per head were needed before then.
+    ns = min((end + 31) // 32, max(256, (end + 255) // 256))
+    return torch.empty(10240 + 16 * 130 * ns, device=device, dtype=torch.float32)
+
+
+def _check(status):
+    if status:
+        raise RuntimeError(f"CUDA decoder launch failed (error {status})")
+
+
+class _Plan:
+    """Capture kernel launches into fixed-size batches, without running them.
+
+    There are no input data or activations in the plan at construction.
+    Each replay copies in fresh data on the calling stream. The graph has
+    addresses for a particular cache and is owned by that cache.
+    """
+
+    BATCH = 8
+    WINDOW = 128  # upper bound on graph storage, independent of cache capacity
+
+    def __init__(self, model, args, cs, start, stream):
+        self.start = start
+        self.key = model._params_key, model.max_seq, cs.data_ptr(), stream
+        count = min(self.WINDOW, model.max_seq - start) // self.BATCH
+        # The caller can enter or leave inference_mode between API calls.
+        with torch.inference_mode(False):
+            self.hidden = torch.empty(HIDDEN, device=cs.device, dtype=torch.bfloat16)
+            self.inputs = self.hidden.new_empty((count * self.BATCH, HIDDEN))
+        self.work = _workspace(start + count * self.BATCH, cs.device)
+        self.graphs = []
+        lib = _extension()
+        recording = torch.cuda.Stream(device=cs.device)
+        with torch.cuda.stream(recording):
+            for i in range(0, count * self.BATCH, self.BATCH):
+                graph = torch.cuda.CUDAGraph()
+                graph.capture_begin(capture_error_mode="thread_local")
+                try:
+                    _check(
+                        lib.decode(
+                            args,
+                            model.num_layers,
+                            model.max_seq,
+                            self.hidden.data_ptr(),
+                            self.inputs[i].data_ptr(),
+                            cs.data_ptr(),
+                            self.work.data_ptr(),
+                            start + i,
+                            self.BATCH,
+                            start + i,
+                            recording.cuda_stream,
+                        )
+                    )
+                finally:
+                    graph.capture_end()
+                self.graphs.append(graph)
+        for graph in self.graphs:
+            if hasattr(graph, "raw_cuda_graph_exec"):
+                _check(lib.upload(graph.raw_cuda_graph_exec(), stream))
+
+    def covers(self, model, cs, stream, pos, n):
+        offset = pos - self.start
+        return (
+            self.key == (model._params_key, model.max_seq, cs.data_ptr(), stream)
+            and offset >= 0
+            and offset + n <= len(self.inputs)
+            and offset % self.BATCH == 0
+            and n % self.BATCH == 0
+        )
+
+    def replay(self, hidden, pos, n, generator):
+        offset = pos - self.start
+        slot = offset // self.BATCH
+        self.hidden.copy_(hidden)
+        # Generate the rest of the CPU stream while the first batch runs.
+        split = offset + self.BATCH
+        self.inputs[offset:split].copy_(_draw(self.BATCH, generator), non_blocking=True)
+        self.graphs[slot].replay()
+        if n > self.BATCH:
+            rest = _draw(n - self.BATCH, generator)
+            self.inputs[split : offset + n].copy_(rest, non_blocking=True)
+            for j in range(slot + 1, slot + n // self.BATCH):
+                self.graphs[j].replay()
+        return self.hidden.clone()
+
+
+def _steps(model, hidden, keys, values, pos, steps, inputs=None, *, rng=None, prepare=False):
+    if pos < 0 or steps < 0 or pos + steps > model.max_seq:
+        raise ValueError("sequence exceeds cache capacity")
+    if not steps:
+        return hidden, keys, values
+    device = hidden.device
+    if device.type != "cuda" or hidden.dtype != torch.bfloat16 or hidden.shape != (HIDDEN,):
+        raise ValueError("expected a CUDA bf16 hidden vector of width 1024")
+    if len(keys) != model.num_layers or len(values) != model.num_layers:
+        raise ValueError("expected one key and value cache per layer")
+    with torch.cuda.device(device):
+        stream = torch.cuda.current_stream(device).cuda_stream
+        weights, use_compact = model._weights(device)
+        cs = model._rope_table(device)
+        shape = (NUM_KV, model.max_seq, HEAD_DIM)
+        for t in (*keys, *values):
+            _validate(t, shape, device)
+
+        packed = None
+        if (
+            use_compact
+            and model.max_seq >= _COMPACT_MIN
+            and isinstance(keys, _Cache)
+            and isinstance(values, _Cache)
+        ):
+            packed = keys.aux
+            signature = tuple(_stamp(t) for t in (*keys, *values))
+            if packed is None or packed is not values.aux or signature != packed.signature:
+                # A changed prefix or new cache storage invalidates the plan.
+                packed = _Packed((model.num_layers, NUM_KV, model.max_seq), device)
+                packed.signature = signature
+                keys.aux = values.aux = packed
+            plan = packed.plan
+            if (
+                rng is not None
+                and plan is not None
+                and packed.valid == pos
+                and plan.covers(model, cs, stream, pos, steps)
+            ):
+                out = plan.replay(hidden, pos, steps, rng)
+                packed.valid = pos + steps
+                return out, keys, values
+        else:
+            for cache in (keys, values):
+                if isinstance(cache, _Cache):
+                    cache.aux = None
+
+        pointers = []
+        for i, row in enumerate(weights):
+            pointers.extend(p.data_ptr() for p in row)
+            pointers.extend((keys[i].data_ptr(), values[i].data_ptr()))
+            pointers.extend(
+                (packed.codes[i].data_ptr(), packed.scales[i].data_ptr())
+                if packed is not None
+                else (0, 0)
+            )
+
+        args = (ctypes.c_void_p * len(pointers))(*pointers)
+        scratch = _workspace(pos + steps, device)
+        out = hidden.clone(memory_format=torch.contiguous_format)
+        lib = _extension()
+        valid = 0 if packed is None else packed.valid
+        first = min(_Plan.BATCH, steps) if rng is not None else steps
+        for offset, count in ((0, first), (first, steps - first)):
+            if count:
+                if rng is not None:
+                    inputs = _draw(count, rng).to(device, non_blocking=True)
+                _check(
+                    lib.decode(
+                        args,
+                        model.num_layers,
+                        model.max_seq,
+                        out.data_ptr(),
+                        inputs.data_ptr() if inputs is not None else None,
+                        cs.data_ptr(),
+                        scratch.data_ptr(),
+                        pos + offset,
+                        count,
+                        valid,
+                        stream,
+                    )
+                )
+                valid = pos + offset + count
+        if packed is not None:
+            packed.valid = valid
+            if prepare and model.max_seq - valid >= _Plan.BATCH:
+                packed.plan = _Plan(model, args, cs, valid, stream)
+    return out, keys, values
+
+
+@torch.no_grad()
+def prefill(model, ctx_len, seed, device=None):
+    """Consume all prompt positions sequentially with the seed + 1 input stream."""
+    if not 0 <= ctx_len <= model.max_seq:
+        raise ValueError("invalid context length")
+    source = next(model.parameters()).device
+    if device is None:
+        device = source if source.type == "cuda" else torch.device("cuda")
+    device = torch.device(device)
+    if device.type != "cuda":
+        raise ValueError("prefill requires CUDA")
+    if device != source:
+        model.to(device)
+    model.eval()
+    device = next(model.parameters()).device
+    h = _random(1, seed, device)[0]
+    keys, values = empty_caches(model.num_layers, model.max_seq, device)
+    inputs = _random(ctx_len, seed + 1, device)
+    return _steps(model, h, keys, values, 0, ctx_len, inputs, prepare=True)
+
+
+@torch.no_grad()
+def decode_steps(model, hidden, k_caches, v_caches, start_pos, n_steps, seed):
+    """Append n_steps to the caches. The input hidden tensor is left unchanged."""
+    rng = torch.Generator(device="cpu").manual_seed(seed + 2)
+    return _steps(model, hidden, k_caches, v_caches, start_pos, n_steps, rng=rng)
+
+
+# Keep the public keyword "decode_steps" in run().
+_decode = decode_steps
+
+
+def run(ctx_len, decode_steps, seed, model=None, max_seq=None):
+    if model is None:
+        model = Model(max_seq=max_seq or max(512, ctx_len + decode_steps))
+    if model.max_seq < ctx_len + decode_steps:
+        raise ValueError("insufficient cache capacity for prefill and decode")
+    model.cuda().eval()
+    state = prefill(model, ctx_len, seed)
+    h, _, _ = _decode(model, *state, ctx_len, decode_steps, seed)
+    return dict(last_hidden=h, ctx_len=ctx_len, decode_steps=decode_steps)

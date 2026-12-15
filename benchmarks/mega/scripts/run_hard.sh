@@ -1128,6 +1128,7 @@ JSON
         fi
         "${KBH_SBX[@]}" timeout "$BUDGET_SECONDS" codex exec \
             -m "$MODEL" \
+            -c 'service_tier="default"' \
             "${EFFORT_ARG[@]}" \
             --dangerously-bypass-approvals-and-sandbox \
             --skip-git-repo-check \

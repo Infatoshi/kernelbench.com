@@ -1,0 +1,1269 @@
+"""Batch-one Kimi Linear decode for the 2304-wide KKKM motif on SM120.
+
+The state dict has the ordinary group-128, low-nibble-first W4 layout.
+Loading/moving a model builds an extra, still int4, inference layout. step
+itself runs one cooperative grid on the calling CUDA stream. The decoder
+writes the KDA S matrices in place and replaces the window and cache views.
+The old convolution windows are read while new ones are being written.
+Callers that fork a sequence must clone its recurrent state first.
+"""
+
+from __future__ import annotations
+
+import functools
+import struct
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+from torch.utils.cpp_extension import load_inline
+
+OP_TYPE = "kimi_linear_w4a16_decode"
+HARDWARE_REQUIRED = ["RTX_PRO_6000"]
+
+
+@dataclass(frozen=True)
+class Config:
+    hidden: int = 2304
+    kda_heads: int = 32
+    kda_head_dim: int = 128
+    short_conv: int = 4
+    mla_heads: int = 32
+    kv_lora: int = 512
+    qk_nope: int = 128
+    qk_rope: int = 64
+    v_head: int = 128
+    rope_theta: float = 10000.0
+    n_experts: int = 64
+    n_active: int = 8
+    n_shared: int = 1
+    moe_inter: int = 1024
+    routed_scaling: float = 2.446
+    group: int = 128
+    pattern: tuple = ("K", "K", "K", "M")
+    dtype: torch.dtype = torch.bfloat16
+
+
+def build_config(shape):
+    return Config(n_experts=int(shape.get("n_experts", 64)))
+
+
+def init_token(cfg, seed):
+    gen = torch.Generator(device="cuda:0").manual_seed(seed + 1)
+    return torch.randn(cfg.hidden, device="cuda:0", generator=gen, dtype=cfg.dtype) * 0.25
+
+
+def init_state(cfg, context_len, seed):
+    gen = torch.Generator(device="cuda:0").manual_seed(seed)
+
+    def rand(*shape, dtype=cfg.dtype):
+        return torch.randn(*shape, generator=gen, device="cuda:0", dtype=dtype)
+
+    result = []
+    for kind in cfg.pattern:
+        if kind == "K":
+            h, d = cfg.kda_heads, cfg.kda_head_dim
+            state = {"S": rand(h, d, d, dtype=torch.float32) * 0.05}
+            for name in ("cq", "ck", "cv"):
+                state[name] = rand(cfg.short_conv - 1, h * d) * 0.1
+        else:
+            state = {
+                "c_kv": rand(context_len, cfg.kv_lora) * 0.1,
+                "k_rope": rand(context_len, cfg.qk_rope) * 0.1,
+            }
+        result.append(state)
+    return result
+
+
+class _Quant(nn.Module):
+    """Canonical checkpoint buffers, either a single matrix or a bank."""
+
+    def __init__(self, k, n, *batch):
+        super().__init__()
+        self.register_buffer("w_q", torch.empty(*batch, k // 2, n, dtype=torch.uint8))
+        self.register_buffer("scales", torch.empty(*batch, k // 128, n, dtype=torch.bfloat16))
+        self.register_buffer("zeros", torch.empty_like(self.scales))
+
+    @torch.no_grad()
+    def initialize(self, generator):
+        # The checkpoint's per-matrix CPU initialization order also makes
+        # Model(cfg) usable on its own, without a load_state_dict call.
+        k2, n = self.w_q.shape[-2:]
+        wq = self.w_q.view(-1, k2, n)
+        scales = self.scales.view(-1, k2 // 64, n)
+        zeros = self.zeros.view_as(scales)
+        for row in range(wq.size(0)):
+            w = torch.randn(2 * k2, n, device="cpu", generator=generator) * 0.02
+            grouped = w.view(-1, 128, n)
+            lo = grouped.amin(1, keepdim=True)
+            hi = grouped.amax(1, keepdim=True)
+            scale = (hi - lo).clamp_min_(1e-8) / 15
+            zero = (-lo / scale).round_().clamp_(0, 15)
+            nib = (grouped / scale + zero).round_().clamp_(0, 15).to(torch.uint8).view(2 * k2, n)
+            wq[row].copy_(nib[0::2] | (nib[1::2] << 4))
+            scales[row].copy_(scale[:, 0])
+            zeros[row].copy_(zero[:, 0])
+
+
+class _Attention(nn.Module):
+    def __init__(self, cfg, kind):
+        super().__init__()
+        if kind == "K":
+            self.q_proj = _Quant(2304, 4096)
+            self.k_proj = _Quant(2304, 4096)
+            self.v_proj = _Quant(2304, 4096)
+            self.g_proj = _Quant(2304, 4096)
+            self.beta_proj = nn.Linear(2304, 32, bias=False, dtype=cfg.dtype)
+            self.conv_w = nn.Parameter(torch.zeros(3, 4096, 4, dtype=cfg.dtype))
+        else:
+            self.q_proj = _Quant(2304, 6144)
+            self.kv_a = _Quant(2304, 576)
+            self.kv_b = _Quant(512, 8192)
+        self.o_proj = _Quant(4096, 2304)
+
+
+class _Experts(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.router = nn.Linear(2304, cfg.n_experts, bias=False, dtype=cfg.dtype)
+        self.gate = _Quant(2304, 1024, cfg.n_experts)
+        self.up = _Quant(2304, 1024, cfg.n_experts)
+        self.down = _Quant(1024, 2304, cfg.n_experts)
+        self.s_gate = _Quant(2304, 1024, 1)
+        self.s_up = _Quant(2304, 1024, 1)
+        self.s_down = _Quant(1024, 2304, 1)
+
+
+class _Block(nn.Module):
+    def __init__(self, cfg, kind):
+        super().__init__()
+        self.attn_norm = nn.Parameter(torch.ones(2304, dtype=cfg.dtype))
+        self.moe_norm = nn.Parameter(torch.ones(2304, dtype=cfg.dtype))
+        self.attn = _Attention(cfg, kind)
+        self.moe = _Experts(cfg)
+
+
+_CPP = r"""
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+#include <cstdint>
+#include <vector>
+void run(const char *, size_t, const std::vector<uintptr_t> &, int, uintptr_t);
+int temporary(int);
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("temporary", &temporary);
+    m.def("step", [](pybind11::bytes weights, const std::vector<uintptr_t> &ptrs, int context,
+                     uintptr_t stream) {
+        char *p;
+        Py_ssize_t sz;
+        if (PyBytes_AsStringAndSize(weights.ptr(), &p, &sz)) throw pybind11::error_already_set();
+        run(p, sz, ptrs, context, stream);
+    });
+}
+"""
+
+
+_CUDA = r"""
+#undef __CUDA_NO_BFLOAT16_CONVERSIONS__
+#include <math_constants.h>
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cooperative_groups.h>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#include <stdexcept>
+#include <utility>
+
+namespace cg = cooperative_groups;
+using bf = __nv_bfloat16;
+using b2 = __nv_bfloat162;
+using u32 = unsigned;
+constexpr int NT = 512, NW = NT / 32;
+constexpr int D = 2304, C = 4096, H = 32, M = 1024, E = 64;
+constexpr int KV = 512, R = 64, QK = KV + R, CHUNK = 64;
+constexpr int NORM_ITEMS = (D + NT - 1) / NT;
+constexpr unsigned ALL = 0xffffffff;
+#define DEV __device__ __forceinline__
+
+// Matrix addresses refer to packed bytes and packed quantization parameters.
+// Weights is passed by value in kernel parameter space, never in scratch.
+struct Matrix {
+    const u32 *w, *sz;
+};
+struct Layer {
+    const bf *an, *mn, *router, *beta, *conv;
+    Matrix in, out, gate_up, down;
+};
+struct Weights {
+    Layer layers[4];
+    Matrix key, val;
+};
+
+struct Recurrent {
+    float *s;
+    bf *hist[3];
+};
+struct Work {
+    bf hidden[D];
+    float qkvg[4 * C], beta[32];
+    bf attn[C], raw[H * 192];
+    bf query[H * QK];
+    float latent[H * KV];
+    float logits[E];
+    alignas(128) float ffn[9 * M];
+};
+struct Args {
+    const bf *input;
+    bf *output;
+    Work *tmp;
+    Recurrent state[3];
+    bf *next[9];
+    const bf *oldkv, *oldkr;
+    bf *kv, *kr;
+};
+
+// Only one stage is live in shared memory at a time. The attention tile
+// sets the 96 KiB limit. All CTAs have to be simultaneously resident.
+union Shared {
+    struct {
+        bf x[C];
+        float red[NW];
+        int ids[9];
+        float weights[9];
+        alignas(16) float ff[9 * M];
+    } r;
+    struct {
+        bf v[CHUNK][KV];
+        float2 sc[4][H][CHUNK / 2];
+    } mla;
+};
+
+DEV int tid() { return threadIdx.x; }
+DEV int lane() { return threadIdx.x & 31; }
+DEV int warp() { return threadIdx.x >> 5; }
+DEV int wid() { return blockIdx.x * NW + warp(); }
+DEV int nwarps() { return gridDim.x * NW; }
+DEV float asbf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+DEV float sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
+DEV float silu(float x) { return x * sigmoid(x); }
+DEV float wsum(float f) {
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1)
+        f += __shfl_down_sync(ALL, f, s);
+    return f;
+}
+DEV float block_sum(float val, float *red) {
+#pragma unroll
+    for (int i = 16; i > 0; i >>= 1) {
+        float v = __shfl_xor_sync(ALL, val, i);
+        val += v;
+    }
+    if (lane() == 0) red[warp()] = val;
+    __syncthreads();
+    val = red[lane() % NW];
+#pragma unroll
+    for (int i = NW / 2; i > 0; i >>= 1) {
+        float v = __shfl_xor_sync(ALL, val, i);
+        val += v;
+    }
+    return val;
+}
+
+// Replicate a small norm per CTA. This also broadcasts the normalized
+// input to every GEMV warp, without another grid barrier. Within a group
+// of four channels the order is 0, 2, 1, 3 to match the unpack below.
+DEV int interleave(int i) { return (i & ~3) | ((i & 2) >> 1) | ((i & 1) << 1); }
+DEV void norm(const bf *x, const bf *weight, Shared &sm) {
+    float sum = 0, a[NORM_ITEMS], b[NORM_ITEMS];
+#pragma unroll
+    for (int j = 0; j < NORM_ITEMS; ++j) {
+        int i = j * NT + tid();
+        a[j] = i < D ? x[i] : bf(0.f);
+        b[j] = i < D ? weight[i] : bf(0.f);
+        sum += a[j] * a[j];
+    }
+    float r = rsqrtf(block_sum(sum, sm.r.red) * (1.f / D) + 1e-6f);
+#pragma unroll
+    for (int j = 0; j < NORM_ITEMS; ++j)
+        if (j * NT + tid() < D)
+            sm.r.x[j * NT + interleave(tid())] = __float2bfloat16_rn(a[j] * r * b[j]);
+    __syncthreads();
+}
+
+DEV b2 to_pair(u32 x) { return *reinterpret_cast<b2 *>(&x); }
+// Four pairs of integers from one word. The low 4 mantissa bits at
+// exponent 7 have unit value. Subtraction removes both the bias and z.
+DEV b2 unpack(u32 u, b2 scale, b2 zero) {
+    u32 v = (u & 0x000f000fu) | 0x43004300u;
+    b2 q = *reinterpret_cast<b2 *>(&v);
+    return __hmul2(__hsub2(q, zero), scale);
+}
+
+// Stream the selected expert weights with low L2 priority so the
+// projections common to successive tokens can stay in cache.
+enum Cache { Streaming, Reusable };
+template <Cache Policy> DEV u32 weight_load(const u32 *ptr) {
+    unsigned long long policy;
+    u32 x;
+    if constexpr (Policy == Reusable)
+        asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+    else
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm("ld.global.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(x) : "l"(ptr), "l"(policy));
+    return x;
+}
+
+// V projects the reduced FP32 latent, one output per warp.
+DEV float value_dot(Matrix m, int row, const float *x) {
+    constexpr int K = KV;
+    const u32 *w = m.w + row * (K / 8) + lane();
+    const u32 *p = m.sz + row * (K / 128) + (lane() >> 4);
+    float a = 0, b = 0, c = 0, d = 0;
+#pragma unroll 4
+    for (int i = 0; i < K / 256; ++i) {
+        u32 q = w[32 * i], sz = p[2 * i];
+        b2 scale = to_pair(__byte_perm(sz, 0, 0x1010)), zero = to_pair(__byte_perm(sz, 0, 0x3232));
+        const float *v = x + i * 256 + lane() * 8;
+        float z[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+            z[r] = v[r];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(unpack(q >> (4 * j), scale, zero));
+            if (j & 1) {
+                a += f.x * z[j];
+                b += f.y * z[j + 4];
+            } else {
+                c += f.x * z[j];
+                d += f.y * z[j + 4];
+            }
+        }
+    }
+    return wsum((a + b) + (c + d));
+}
+
+DEV void mma(float4 &d, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+DEV u32 bits(b2 x) { return *reinterpret_cast<u32 *>(&x); }
+
+template <Cache Policy> DEV uint2 weight_pair(const uint2 *p) {
+    unsigned long long policy;
+    uint2 x;
+    if constexpr (Policy == Reusable)
+        asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+    else
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+        : "=r"(x.x), "=r"(x.y)
+        : "l"(p), "l"(policy));
+    return x;
+}
+
+// Pair two outputs, with one warp covering eight 16-wide pieces of
+// each quantization group. A holds both weights, B the matching input.
+// The diagonal of each 8x8 product contains the eight partial dot products.
+// Accumulate over groups first, then gather and reduce just these diagonals.
+template <int K, Cache Policy> DEV float2 dot2(Matrix m, int pair, const bf *x) {
+    const u32 *w = m.w + pair * (K / 4) + lane();
+    const uint2 *p = reinterpret_cast<const uint2 *>(m.sz) + pair * (K / 128);
+    const uint2 *a = reinterpret_cast<const uint2 *>(x) + lane();
+    // Limit roundoff in long MMA dependency chains. Partition the K groups
+    // into short contiguous runs, then combine their FP32 sums. The dense
+    // 2304-input projections use six runs of three groups. Four runs work
+    // well for the expert and split output projections.
+    constexpr int Runs = (Policy == Reusable && K == D) ? 6 : 4;
+    float4 parts[Runs] = {};
+#pragma unroll
+    for (int i = 0; i < K / 128; ++i) {
+        u32 q = weight_load<Policy>(w + 32 * i);
+        uint2 sz = weight_pair<Policy>(p + i);
+        b2 s0 = to_pair(__byte_perm(sz.x, 0, 0x1010)), s1 = to_pair(__byte_perm(sz.y, 0, 0x1010));
+        b2 z0 = to_pair(__byte_perm(sz.x, 0, 0x3232)), z1 = to_pair(__byte_perm(sz.y, 0, 0x3232));
+        u32 r0 = bits(unpack(q, s0, z0));
+        u32 r1 = bits(unpack(q >> 8, s1, z1));
+        u32 r2 = bits(unpack(q >> 4, s0, z0));
+        u32 r3 = bits(unpack(q >> 12, s1, z1));
+        uint2 v = a[32 * i];
+        u32 b0 = v.x, b1 = v.y;
+        mma(parts[i * Runs / (K / 128)], r0, r1, r2, r3, b0, b1);
+    }
+    float4 d = parts[0];
+#pragma unroll
+    for (int i = 1; i < Runs; ++i) {
+        d.x += parts[i].x;
+        d.y += parts[i].y;
+        d.z += parts[i].z;
+        d.w += parts[i].w;
+    }
+    int z = lane() & 7;
+    float y0 = __shfl_sync(ALL, (lane() & 4) ? d.y : d.x, 4 * z + (z >> 1));
+    float y1 = __shfl_sync(ALL, (lane() & 4) ? d.w : d.z, 4 * z + (z >> 1));
+#pragma unroll
+    for (int i = 4; i > 0; i >>= 1) {
+        y0 += __shfl_down_sync(ALL, y0, i);
+        y1 += __shfl_down_sync(ALL, y1, i);
+    }
+    return {y0, y1};
+}
+
+DEV float small_dot(const bf *x, const bf *w, Shared &sm) {
+    float acc = 0;
+#pragma unroll
+    for (int i = 0; i < NORM_ITEMS; ++i)
+        if (tid() + i * NT < D) acc += float(x[tid() + i * NT]) * float(w[tid() + i * NT]);
+    return asbf(block_sum(acc, sm.r.red));
+}
+
+// In the last 32 CTAs, compute the BF16 beta projection alongside the
+// wide W4 projection. The latter is ordered Q, K, V, decay. The first
+// three fuse the length-four convolution with writing the next window.
+DEV void kda_project(const Layer &l, Work *work, const Recurrent &state, bf *const *next_hist,
+                     Shared &sm) {
+    if (blockIdx.x >= gridDim.x - H) {
+        int h = blockIdx.x + H - gridDim.x;
+        float b = small_dot(sm.r.x, l.beta + h * D, sm);
+        if (!tid()) work->beta[h] = sigmoid(b);
+    }
+    for (int pair = wid(); pair < 2 * C; pair += nwarps()) {
+        float2 y = dot2<D, Reusable>(l.in, pair, sm.r.x);
+        int idx = pair / (C / 2), col = pair % (C / 2);
+        if (!lane()) {
+            b2 value = __float22bfloat162_rn(y);
+            float2 r = __bfloat1622float2(value);
+            if (idx < 3) {
+                b2 *hist = reinterpret_cast<b2 *>(state.hist[idx]) + col;
+                b2 a = hist[0], b = hist[C / 2], c = hist[C];
+                uint4 w = reinterpret_cast<const uint4 *>(l.conv)[pair];
+                b2 *next = reinterpret_cast<b2 *>(next_hist[idx]) + col;
+                next[0] = b;
+                next[C / 2] = c;
+                next[C] = value;
+                float2 x0 = __bfloat1622float2(a), x1 = __bfloat1622float2(b),
+                       x2 = __bfloat1622float2(c);
+                float2 w0 = __bfloat1622float2(to_pair(w.x)), w1 = __bfloat1622float2(to_pair(w.y));
+                float2 w2 = __bfloat1622float2(to_pair(w.z)), w3 = __bfloat1622float2(to_pair(w.w));
+                r.x = asbf(silu((x0.x * w0.x + x1.x * w0.y) + (x2.x * w1.x + r.x * w1.y)));
+                r.y = asbf(silu((x0.y * w2.x + x1.y * w2.y) + (x2.y * w3.x + r.y * w3.y)));
+                if (!idx) {
+                    r.x *= 0.08838834764831845f;
+                    r.y *= 0.08838834764831845f;
+                }
+            } else {
+                // exp(-softplus(x)) = sigmoid(-x)
+                r.x = sigmoid(-r.x);
+                r.y = sigmoid(-r.y);
+            }
+            reinterpret_cast<float2 *>(work->qkvg)[pair] = r;
+        }
+    }
+}
+
+DEV float column_reduce(float a, float *mem) {
+    mem[tid()] = a;
+    __syncthreads();
+    float b = 0.f;
+#pragma unroll
+    for (int i = 0; i < NW; i++)
+        b += mem[i * 32 + lane()];
+    return b;
+}
+
+// Each CTA owns 32 columns of one head. Keep eight decayed entries
+// per thread through the prediction reduction and the rank-one update.
+// The second reduction reads the updated state directly from registers.
+DEV void recurrence(const Recurrent &state, Work *work, Shared &sm) {
+    constexpr int V = 32;
+    constexpr int T = NT / V, U = 128 / T;
+    for (int job = blockIdx.x; job < C / V; job += gridDim.x) {
+        int h = job / (128 / V), v = job * V + tid() % V, k = tid() / V;
+        int vcol = v % 128;
+        float key[U], query[U], s[U];
+        float beta = work->beta[h];
+        float value = work->qkvg[2 * C + v];
+        float pred = 0;
+#pragma unroll
+        for (int j = 0; j < U; ++j) {
+            int row = h * 128 + k * U + j;
+            key[j] = work->qkvg[C + row];
+            query[j] = work->qkvg[row];
+            s[j] = state.s[row * 128 + vcol] * work->qkvg[3 * C + row];
+            pred += key[j] * s[j];
+        }
+        value -= column_reduce(pred, reinterpret_cast<float *>(sm.r.x));
+        float result = 0;
+#pragma unroll
+        for (int j = 0; j < U; ++j) {
+            int row = h * 128 + k * U + j;
+            float r = s[j] + (beta * key[j]) * value;
+            state.s[row * 128 + vcol] = r;
+            result += query[j] * r;
+        }
+        result = column_reduce(result, reinterpret_cast<float *>(sm.r.x) + V * NW);
+        if (tid() < V) work->attn[v] = result;
+        __syncthreads();
+    }
+}
+
+DEV void prefetch(const u32 *p, int bytes) {
+    unsigned long long policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile("cp.async.bulk.prefetch.L2.global.L2::cache_hint [%0], %1, %2;" ::"l"(p), "r"(bytes),
+                 "l"(policy));
+}
+// Issue independent L2 hints for the always-active expert in parallel
+// with the output-projection barrier.
+DEV void prefetch_shared(const Layer &l) {
+    int j = blockIdx.x;
+    if (!tid() && j < 128) {
+        prefetch(l.gate_up.w + (E * M + 8 * j) * (D / 4), 8 * D);
+        prefetch(l.down.w + (E * D + 16 * j) * (M / 8), 8 * M);
+        prefetch(l.gate_up.sz + (E * M + 8 * j) * (D / 64), D / 2);
+    }
+}
+
+// Two warps each process 2048 inputs for the same output pair.
+// Keep all their partial results inside the block.
+DEV void out_project(const Layer &l, Work *work, const bf *res, Shared &sm) {
+    constexpr int Splits = 2;
+    constexpr int Pairs = NW / Splits;
+    if (blockIdx.x * Pairs >= D / 2) return;
+#pragma unroll
+    for (int i = 0; i < C / NT; ++i) {
+        int j = i * NT + tid();
+        sm.r.x[interleave(j)] = work->attn[j];
+    }
+    __syncthreads();
+    int part = warp() & 1;
+    // The packed pair's second input slice follows its first one in memory.
+    float2 value = dot2<C / 2, Reusable>(l.out, wid(), sm.r.x + part * (C / 2));
+    float2 *totals = reinterpret_cast<float2 *>(sm.r.ff);
+    if (!lane()) totals[warp()] = value;
+    __syncthreads();
+    if (tid() < Pairs) {
+        float2 a = totals[2 * tid()], b = totals[2 * tid() + 1];
+        b2 v = __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
+        int p = blockIdx.x * Pairs + tid();
+        reinterpret_cast<b2 *>(work->hidden)[p] = __hadd2(reinterpret_cast<const b2 *>(res)[p], v);
+    }
+}
+
+// Logits have already rounded to BF16. Make a sortable key with a
+// deterministic index tie break, to use integer warp-wide max reductions.
+DEV int rank_logit(float x, int id) {
+    int s = __float_as_int(x) >> 16;
+    int key = (s < 0 ? s ^ 0x7fff : s);
+    return (key + 32768) * 64 + (63 - id);
+}
+
+DEV void select_experts(Work *work, Shared &sm) {
+    // Deterministic warp-wide selection. The full softmax denominator
+    // cancels when normalizing the selected probabilities.
+    if (warp() == 0) {
+        int i = lane();
+        float l0 = work->logits[i], l1 = work->logits[i + 32];
+        int a = rank_logit(l0, i), b = rank_logit(l1, i + 32);
+        float best = 0, value = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int key = __reduce_max_sync(ALL, max(a, b));
+            int id = 63 - (key & 63);
+            float x = __shfl_sync(ALL, id < 32 ? l0 : l1, id & 31);
+            if (j == 0) best = x;
+            if (i == j) {
+                sm.r.ids[j] = id;
+                value = __expf(x - best);
+            }
+            if (a == key) a = -1;
+            if (b == key) b = -1;
+        }
+        float sum = value;
+#pragma unroll
+        for (int s = 4; s > 0; s >>= 1)
+            sum += __shfl_xor_sync(ALL, sum, s);
+        if (i == 8) sm.r.ids[8] = E;
+        __syncwarp();
+        if (i <= 8) {
+            sm.r.weights[i] = (i == 8) ? 1.f : 2.446f * value / sum;
+        }
+    }
+    __syncthreads();
+}
+
+// Split the two four-element halves of a lane's eight activations so
+// that the down GEMV can use contiguous four-float shared loads.
+DEV int xidx(int i) { return (i & ~255) + (i & 3) + ((i & 4) << 5) + ((i & 248) >> 1); }
+DEV void gate_up(const Layer &l, Work *work, Shared &sm) {
+    select_experts(work, sm);
+    for (int job = wid(); job < 8 * M; job += nwarps()) {
+        int row = sm.r.ids[job / M] * M + job % M;
+        float2 y = dot2<D, Streaming>(l.gate_up, row, sm.r.x);
+        if (!lane()) work->ffn[xidx(job)] = silu(y.x) * y.y;
+    }
+}
+
+struct WGroup {
+    uint4 w, sz;
+};
+DEV WGroup load_down(Matrix m, int row) {
+    unsigned long long policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    WGroup a;
+    const u32 *w = m.w + row * 128;
+    const u32 *p = m.sz + row * 8;
+    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(a.w.x), "=r"(a.w.y), "=r"(a.w.z), "=r"(a.w.w)
+                 : "l"(w + lane() * 4), "l"(policy));
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        reinterpret_cast<u32 *>(&a.sz)[j] = weight_load<Streaming>(p + 2 * j + (lane() >> 4));
+    return a;
+}
+DEV float down_dot(WGroup raw, const float *x) {
+    float a = 0, b = 0, c = 0, d = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        u32 q = reinterpret_cast<u32 *>(&raw.w)[i];
+        u32 sz = reinterpret_cast<u32 *>(&raw.sz)[i];
+        b2 scale = to_pair(__byte_perm(sz, 0, 0x1010)), zero = to_pair(__byte_perm(sz, 0, 0x3232));
+        const float *v = x + i * 256 + lane() * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(unpack(q >> (4 * j), scale, zero));
+            if (j & 1) {
+                a += f.x * v[j];
+                b += f.y * v[j + 128];
+            } else {
+                c += f.x * v[j];
+                d += f.y * v[j + 128];
+            }
+        }
+    }
+    return (a + b) + (c + d);
+}
+
+// Output-stationary MoE. One warp reduces all nine experts for one
+// output, looking ahead one packed row during the previous dot product.
+// D is a multiple of NW, so the condition around __syncthreads is uniform.
+DEV void expert_down(const Layer &l, Work *work, Shared &sm, bf *dst) {
+    int row = wid();
+    if (row < D) {
+        WGroup cur = load_down(l.down, sm.r.ids[0] * D + row);
+        float *x = sm.r.ff;
+#pragma unroll
+        for (int i = 0; i < (9 * M / 4 + NT - 1) / NT; ++i)
+            if (i * NT + tid() < 9 * M / 4)
+                reinterpret_cast<float4 *>(x)[i * NT + tid()] =
+                    reinterpret_cast<float4 *>(work->ffn)[i * NT + tid()];
+        __syncthreads();
+        float sum = 0;
+#pragma unroll 1
+        for (int e = 0; e < 9; ++e) {
+            WGroup g = cur;
+            if (e + 1 < 9) cur = load_down(l.down, sm.r.ids[e + 1] * D + row);
+            sum += sm.r.weights[e] * down_dot(g, x + e * M);
+        }
+        sum = wsum(sum);
+        if (!lane()) dst[row] = asbf(sum) + float(work->hidden[row]);
+    }
+}
+// Multi-head latent attention. Fold K into the query and apply V only
+// after the softmax-weighted sum of the compressed history.
+
+DEV void prefetch_kv(const Args &a, int len) {
+    // Warm the first part of a reused cache while the input projection finishes.
+    constexpr int N = 24;
+    if (!tid() && a.oldkv == a.kv) {
+        int start = blockIdx.x * N, count = min(N, len - start);
+        if (count > 0) {
+            prefetch(reinterpret_cast<const u32 *>(a.kv + start * KV), count * KV * 2);
+        }
+    }
+}
+// Each RoPE pair is together in a single warp. Rotate the pairs of
+// Q and the new key directly at the output of the int4 GEMV.
+DEV void mla_project(const Layer &l, const Args &a, int pos, Shared &sm) {
+    for (int pair = wid(); pair < (H * 192 + QK) / 2; pair += nwarps()) {
+        float2 y = dot2<D, Reusable>(l.in, pair, sm.r.x);
+        if (!lane()) {
+            b2 v = __float22bfloat162_rn(y);
+            int k = pair - H * 96, p = pair % 96, h = pair / 96;
+            if (k < 0 && p < 64) {
+                reinterpret_cast<b2 *>(a.tmp->raw)[pair] = v;
+            } else if (k >= 0 && k < KV / 2) {
+                reinterpret_cast<b2 *>(a.kv + pos * KV)[k] = v;
+            } else {
+                int j = k < 0 ? p - 64 : k - KV / 2;
+                bf *base = k < 0 ? a.tmp->query + h * QK + KV : a.kr + pos * R;
+                // log(10000) / 32 for the 64-channel RoPE head.
+                float t = pos * __expf(-0.28782313662425574f * j);
+                float cs = __cosf(t), sn = __sinf(t);
+                float2 z = __bfloat1622float2(v);
+                reinterpret_cast<b2 *>(base)[j] =
+                    __floats2bfloat162_rn(z.x * cs - z.y * sn, z.y * cs + z.x * sn);
+            }
+        }
+    }
+}
+// Each warp evaluates eight components of Wk times the non-RoPE query.
+// The four pairs use the same 128 per-input scale and zero values since
+// the quantization groups here lie along the output of this transposed map.
+DEV void absorb(Matrix key, const Args &a, int pos) {
+    Work *work = a.tmp;
+
+    constexpr int N = 4;
+    if (wid() * N < H * KV / 2) {
+        int job = wid() * N;
+        int k = job % (KV / 2), h = job / (KV / 2);
+        uint4 sz = reinterpret_cast<const uint4 *>(key.sz)[(job / 64) * 32 + lane()];
+        const bf *x = work->raw + h * 192 + 4 * lane();
+        uint2 z = *reinterpret_cast<const uint2 *>(x);
+        b2 s02 = to_pair(__byte_perm(sz.x, sz.z, 0x5410)),
+           z02 = to_pair(__byte_perm(sz.x, sz.z, 0x7632));
+        b2 s13 = to_pair(__byte_perm(sz.y, sz.w, 0x5410)),
+           z13 = to_pair(__byte_perm(sz.y, sz.w, 0x7632));
+        float u[N], v[N];
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            u32 q = key.w[(job + i) * 32 + lane()];
+            b2 a0 = unpack(q, s02, z02);
+            b2 a1 = unpack(q >> 4, s02, z02);
+            b2 a2 = unpack(q >> 8, s13, z13);
+            b2 a3 = unpack(q >> 12, s13, z13);
+            float4 r = {};
+            mma(r, bits(a0), bits(a1), bits(a2), bits(a3), __byte_perm(z.x, z.y, 0x5410),
+                __byte_perm(z.x, z.y, 0x7632));
+            int l = lane() & 7;
+            u[i] = __shfl_sync(ALL, (lane() & 4) ? r.y : r.x, 4 * l + (l >> 1));
+            v[i] = __shfl_sync(ALL, (lane() & 4) ? r.w : r.z, 4 * l + (l >> 1));
+        }
+#pragma unroll
+        for (int s = 4; s > 0; s >>= 1) {
+#pragma unroll
+            for (int i = 0; i < N; ++i) {
+                u[i] += __shfl_down_sync(ALL, u[i], s);
+                v[i] += __shfl_down_sync(ALL, v[i], s);
+            }
+        }
+        if (!lane()) {
+#pragma unroll
+            for (int i = 0; i < N; ++i)
+                reinterpret_cast<b2 *>(work->query + h * QK)[k + i] = __floats2bfloat162_rn(u[i], v[i]);
+        }
+    }
+    int i = blockIdx.x * NT + tid();
+    if (a.oldkv != a.kv) {
+        for (int j = i; j < pos * KV / 8; j += gridDim.x * NT) {
+            reinterpret_cast<uint4 *>(a.kv)[j] = reinterpret_cast<const uint4 *>(a.oldkv)[j];
+            if (j < pos * R / 8)
+                reinterpret_cast<uint4 *>(a.kr)[j] = reinterpret_cast<const uint4 *>(a.oldkr)[j];
+        }
+    }
+}
+using Partial = bf;
+// Split the sequence into 64-token panels. Each scoring warp covers 16
+// tokens, a quarter of K and all 32 heads. A swizzled shared-memory tile
+// saves the latent as it goes by. LDMATRIX transposes it for the PV product.
+DEV uint4 load_panel(Shared &sm, int k, int n) {
+    uint4 b;
+    int r = k + (lane() & 15), c = (n >> 3) + (lane() >> 4);
+    u32 ptr = __cvta_generic_to_shared(&sm.mla.v[r][8 * (c ^ (r & 7))]);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
+                 : "r"(ptr));
+    return b;
+}
+DEV uint4 load_k(const bf *p, int len) {
+    uint4 v;
+    unsigned long long pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    unsigned long long keep;
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(keep));
+    // Limit the latent history competing with recurrent data and weights
+    // in L2. Longer histories are streamed once per token.
+    pol = (len < 10 * 1024 * 1024 / (KV * 2)) ? keep : pol;
+    asm("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p), "l"(pol));
+    return v;
+}
+DEV void store_k(Shared &sm, int t, int col, uint4 v) {
+    *reinterpret_cast<uint4 *>(&sm.mla.v[t][8 * ((col >> 3) ^ (t & 7))]) = v;
+}
+DEV void panel(const Args &a, int len, Partial *partial, float2 *stats, Shared &sm) {
+    const int chunks = (len + CHUNK - 1) / CHUNK;
+    for (int chunk = blockIdx.x; chunk < chunks; chunk += gridDim.x) {
+        int r = lane() >> 2, c = lane() & 3, split = warp() % 4;
+        int t = 16 * (warp() / 4) + r, tok = chunk * 64 + t;
+        const bf *query = a.tmp->query + r * QK;
+        float4 acc[4] = {};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int k = split * 128 + j * 32 + c * 8;
+            uint4 v0 = (tok < len) ? load_k(a.kv + tok * KV + k, len) : uint4{};
+            uint4 v1 = (tok + 8 < len) ? load_k(a.kv + (tok + 8) * KV + k, len) : uint4{};
+            store_k(sm, t, k, v0);
+            store_k(sm, t + 8, k, v1);
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                uint4 q0 = *reinterpret_cast<const uint4 *>(query + (16 * i) * QK + k);
+                uint4 q1 = *reinterpret_cast<const uint4 *>(query + (16 * i + 8) * QK + k);
+                mma(acc[2 * i], q0.x, q1.x, q0.y, q1.y, v0.x, v0.y);
+                mma(acc[2 * i + 1], q0.x, q1.x, q0.y, q1.y, v1.x, v1.y);
+                mma(acc[2 * i], q0.z, q1.z, q0.w, q1.w, v0.z, v0.w);
+                mma(acc[2 * i + 1], q0.z, q1.z, q0.w, q1.w, v1.z, v1.w);
+            }
+        }
+        int k = 16 * split + 4 * c;
+        uint2 v0 = (tok < len) ? *reinterpret_cast<const uint2 *>(a.kr + tok * R + k) : uint2{};
+        uint2 v1 =
+            (tok + 8 < len) ? *reinterpret_cast<const uint2 *>(a.kr + (tok + 8) * R + k) : uint2{};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint2 q0 = *reinterpret_cast<const uint2 *>(query + 16 * i * QK + KV + k);
+            uint2 q1 = *reinterpret_cast<const uint2 *>(query + (16 * i + 8) * QK + KV + k);
+            mma(acc[2 * i], q0.x, q1.x, q0.y, q1.y, v0.x, v0.y);
+            mma(acc[2 * i + 1], q0.x, q1.x, q0.y, q1.y, v1.x, v1.y);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int h = r + 16 * (i / 2), off = (warp() / 4) * 8 + 4 * (i % 2) + c;
+            sm.mla.sc[split][h][off ^ ((r & 3) * 4)] = {acc[i].x, acc[i].y};
+            sm.mla.sc[split][h + 8][off ^ ((r & 3) * 4)] = {acc[i].z, acc[i].w};
+        }
+        __syncthreads();
+        // Max-subtracted softmax in base 2. Rows past the end of the
+        // sequence contribute neither probability nor latent values.
+        u32 prob[2][8];
+        int h = 16 * (warp() / 8) + r;
+        constexpr float factor = 1.4426950408889634f * 0.07216878364870322f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float2 score[8];
+            float mx = -CUDART_INF_F;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int o = 4 * i + c;
+                float2 s = {0.f, 0.f};
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    float2 x = sm.mla.sc[b][h + j * 8][o ^ ((r & 3) * 4)];
+                    s.x += x.x;
+                    s.y += x.y;
+                }
+                int pos = chunk * 64 + 2 * o;
+                s.x = pos < len ? s.x * factor : -CUDART_INF_F;
+                s.y = pos + 1 < len ? s.y * factor : -CUDART_INF_F;
+                score[i] = s;
+                mx = fmaxf(mx, fmaxf(s.x, s.y));
+            }
+            mx = fmaxf(mx, __shfl_xor_sync(ALL, mx, 2));
+            mx = fmaxf(mx, __shfl_xor_sync(ALL, mx, 1));
+            float denom = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float p0 = exp2f(score[i].x - mx), p1 = exp2f(score[i].y - mx);
+                denom += p0 + p1;
+                prob[j][i] = bits(__floats2bfloat162_rn(p0, p1));
+            }
+            denom += __shfl_xor_sync(ALL, denom, 2);
+            denom += __shfl_xor_sync(ALL, denom, 1);
+            if (!c && warp() % 8 == 0) stats[(h + j * 8) * chunks + chunk] = {mx, denom};
+        }
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int n = 64 * (warp() % 8) + 16 * j;
+            float4 x = {}, y = {};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint4 b = load_panel(sm, 16 * k, n);
+                mma(x, prob[0][2 * k], prob[1][2 * k], prob[0][2 * k + 1], prob[1][2 * k + 1], b.x, b.y);
+                mma(y, prob[0][2 * k], prob[1][2 * k], prob[0][2 * k + 1], prob[1][2 * k + 1], b.z, b.w);
+            }
+            uint2 *o = reinterpret_cast<uint2 *>(partial + (chunk * H + h) * KV + n) + c;
+            o[0] = {bits(__floats2bfloat162_rn(x.x, x.y)), bits(__floats2bfloat162_rn(y.x, y.y))};
+            o[2 * KV] = {bits(__floats2bfloat162_rn(x.z, x.w)), bits(__floats2bfloat162_rn(y.z, y.w))};
+        }
+        __syncthreads();
+    }
+}
+// Merge unnormalized panel numerators with their respective max and
+// sum statistics. The four-value permutation used for coalesced writes
+// is inverted when staging the merged latent for the final V projection.
+DEV void merge(Work *work, const Partial *partial, const float2 *stats, int chunks, Shared &sm) {
+    for (int j = blockIdx.x; j < H * KV / 128; j += gridDim.x) {
+        int h = j / (KV / 128);
+        float mx = -CUDART_INF_F;
+        for (int i = lane(); i < chunks; i += 32)
+            mx = fmaxf(mx, stats[h * chunks + i].x);
+#pragma unroll
+        for (int i = 16; i > 0; i >>= 1)
+            mx = fmaxf(mx, __shfl_xor_sync(ALL, mx, i));
+        float denom = 0, val = 0, val2 = 0, val3 = 0, val4 = 0;
+#pragma unroll 8
+        for (int i = warp(); i < chunks; i += NW) {
+            float2 s = stats[h * chunks + i];
+            float f = exp2f(s.x - mx);
+            denom += s.y * f;
+            uint2 q = reinterpret_cast<const uint2 *>(partial)[i * H * KV / 4 + j * 32 + lane()];
+            float2 v = __bfloat1622float2(to_pair(q.x)), u = __bfloat1622float2(to_pair(q.y));
+            val += v.x * f;
+            val2 += v.y * f;
+            val3 += u.x * f;
+            val4 += u.y * f;
+        }
+        float *buf = reinterpret_cast<float *>(sm.r.x);
+        buf[tid()] = val;
+        buf[tid() + NT] = val2;
+        buf[tid() + 2 * NT] = val3;
+        buf[tid() + 3 * NT] = val4;
+        if (!lane()) sm.r.red[warp()] = denom;
+        __syncthreads();
+        if (warp() == 0) {
+            val = 0;
+            val2 = 0;
+            val3 = 0;
+            val4 = 0;
+            denom = 0;
+#pragma unroll
+            for (int i = 0; i < NW; i++) {
+                val += buf[32 * i + lane()];
+                val2 += buf[NT + 32 * i + lane()];
+                val3 += buf[2 * NT + 32 * i + lane()];
+                val4 += buf[3 * NT + 32 * i + lane()];
+                denom += sm.r.red[i];
+            }
+            reinterpret_cast<float4 *>(work->latent)[j * 32 + lane()] = {val / denom, val2 / denom,
+                                                                         val3 / denom, val4 / denom};
+        }
+        __syncthreads();
+    }
+}
+DEV void expand(Work *work, Matrix val, Shared &sm) {
+    int h = blockIdx.x / 4;
+    if (h < H) {
+        float *x = sm.r.ff;
+        int idx = (tid() & ~14) | ((tid() & 6) << 1) | ((tid() & 8) >> 2);
+        x[tid()] = work->latent[h * KV + idx];
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int i = blockIdx.x * 32 + warp() + j * NW;
+            float v = value_dot(val, i, x);
+            if (!lane()) work->attn[i] = __float2bfloat16_rn(v);
+        }
+    }
+}
+
+// One cooperative grid for the entire token. Split-phase barriers below
+// overlap independent work with other CTAs finishing a producer stage.
+__global__ __launch_bounds__(NT, 1) void decode(const __grid_constant__ Weights w,
+                                                const __grid_constant__ Args a, int pos) {
+    extern __shared__ __align__(16) unsigned char buffer[];
+    Shared &sm = *reinterpret_cast<Shared *>(buffer);
+    cg::grid_group g = cg::this_grid();
+    Work *work = a.tmp;
+#pragma unroll 1
+    for (int i = 0; i < 4; ++i) {
+        const Layer &l = w.layers[i];
+        const bf *x = i == 0 ? a.input : work->hidden;
+        norm(x, l.an, sm);
+        if (i < 3) {
+            kda_project(l, work, a.state[i], a.next + 3 * i, sm);
+            g.sync();
+            recurrence(a.state[i], work, sm);
+            g.sync();
+        } else {
+            int len = pos + 1, chunks = (len + CHUNK - 1) / CHUNK;
+            Partial *partial = reinterpret_cast<Partial *>(work + 1);
+            float2 *stats = reinterpret_cast<float2 *>(partial + chunks * H * KV);
+            mla_project(l, a, pos, sm);
+            auto input_ready = g.barrier_arrive();
+            prefetch_kv(a, pos);
+            g.barrier_wait(std::move(input_ready));
+            absorb(w.key, a, pos);
+            g.sync();
+            panel(a, len, partial, stats, sm);
+            g.sync();
+            merge(work, partial, stats, chunks, sm);
+            g.sync();
+            expand(work, w.val, sm);
+            g.sync();
+        }
+        out_project(l, work, x, sm);
+        auto attn_ready = g.barrier_arrive();
+        prefetch_shared(l);
+        g.barrier_wait(std::move(attn_ready));
+        norm(work->hidden, l.mn, sm);
+        if (blockIdx.x < E) {
+            float s = small_dot(sm.r.x, l.router + blockIdx.x * D, sm);
+            if (!tid()) work->logits[blockIdx.x] = s;
+        }
+        // The shared expert is independent of the logits. Its output is
+        // consumed only after the subsequent gate/up grid synchronization.
+        auto routed = g.barrier_arrive();
+        if (blockIdx.x >= gridDim.x - M / NW) {
+            int row = wid() + M - nwarps();
+            float2 y = dot2<D, Streaming>(l.gate_up, E * M + row, sm.r.x);
+            if (!lane()) work->ffn[8 * M + xidx(row)] = silu(y.x) * y.y;
+        }
+        g.barrier_wait(std::move(routed));
+        gate_up(l, work, sm);
+        g.sync();
+        expert_down(l, work, sm, i == 3 ? a.output : work->hidden);
+        if (i < 3) g.sync();
+    }
+}
+int temporary(int pos) {
+    return sizeof(Work) + ((pos + CHUNK) / CHUNK) * H * (sizeof(Partial) * KV + 8);
+}
+static void check_cuda(cudaError_t status) {
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+void run(const char *data, size_t sz, const std::vector<uintptr_t> &ptrs, int pos, uintptr_t stream) {
+    if (sz != sizeof(Weights) || ptrs.size() * sizeof(uintptr_t) != sizeof(Args))
+        throw std::runtime_error("Invalid descriptor size");
+    Weights w;
+    Args a;
+    std::memcpy(&w, data, sz);
+    std::memcpy(&a, ptrs.data(), sizeof(a));
+    void *params[] = {&w, &a, &pos};
+    int device, sms, blocks;
+    check_cuda(cudaGetDevice(&device));
+    check_cuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    static thread_local int configured = -1;
+    if (configured != device) {
+        check_cuda(
+            cudaFuncSetAttribute(decode, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Shared)));
+        configured = device;
+    }
+    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, decode, NT, sizeof(Shared)));
+    if (blocks < 1 || sms < D / NW)
+        throw std::runtime_error(
+            "decode requires 144 resident blocks and 96 KiB of shared memory per block");
+    check_cuda(cudaLaunchCooperativeKernel((void *)decode, sms, NT, params, sizeof(Shared),
+                                           reinterpret_cast<cudaStream_t>(stream)));
+}
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def _extension():
+    return load_inline(
+        name="kimi_linear_mega",
+        cpp_sources=_CPP,
+        cuda_sources=_CUDA,
+        extra_cflags=["-O3"],
+        extra_cuda_cflags=["-O3", "--use_fast_math", "-lineinfo"],
+        no_implicit_headers=True,
+        verbose=False,
+    )
+
+
+class Model(nn.Module):
+    """A single batch-one decode block with the KKKM checkpoint schema.
+
+    For an existing checkpoint, construction under torch.device("meta")
+    followed by load_state_dict(..., assign=True) skips CPU initialization.
+    The inference layout is rebuilt on load and device moves.
+    """
+
+    def __init__(self, cfg):
+        super().__init__()
+        if any(getattr(cfg, name) != value for name, value in vars(Config()).items()):
+            raise ValueError("This kernel specializes the KKKM block with 64 experts")
+        self.cfg = cfg
+        self.blocks = nn.ModuleList(_Block(cfg, kind) for kind in cfg.pattern)
+        self._storage = []
+        self._cache = None
+        self._weights = None
+        if not self.blocks[0].attn_norm.is_meta:
+            self.reset_parameters()
+
+    @torch.no_grad()
+    def reset_parameters(self):
+        generator = torch.Generator(device="cpu").manual_seed(1234)
+
+        def normal(tensor, std):
+            # Generate the small BF16 parameters in the same order as the
+            # unquantized projections and convolution in the checkpoint.
+            t = torch.empty(tensor.shape, device="cpu", dtype=tensor.dtype)
+            tensor.copy_(t.normal_(0.0, std, generator=generator))
+
+        for mod in self.modules():
+            if isinstance(mod, _Quant):
+                mod.initialize(generator)
+            elif isinstance(mod, nn.Linear):
+                normal(mod.weight, 0.02)
+            elif isinstance(mod, _Attention) and hasattr(mod, "conv_w"):
+                normal(mod.conv_w, 0.1)
+        self._prepare()
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse)
+        self._prepare()
+        return self
+
+    def load_state_dict(self, *args, **kwargs):
+        result = super().load_state_dict(*args, **kwargs)
+        self._prepare()
+        return result
+
+    @torch.no_grad()
+    def _prepare(self):
+        self._storage = []
+        self._cache = None
+        self._weights = None
+        if not self.blocks[0].attn_norm.is_cuda:
+            return
+        if self.blocks[0].attn_norm.dtype != torch.bfloat16:
+            raise ValueError("The W4A16 kernel requires BF16 parameters")
+        self._ext = _extension()
+        ptrs = []
+
+        def put(w, s, z):
+            # Pack one (scale, 128 + zero) pair per 128 weights. An integer
+            # zero point in [0,15] is exact after the BF16 exponent bias.
+            # The unchanged nibbles in w still encode two weights per byte.
+            w = w.contiguous()
+            sz = torch.stack((s, z + 128), dim=-1)
+            self._storage.extend((w, sz))
+            ptrs.extend((w.data_ptr(), sz.data_ptr()))
+
+        def pack_down(*matrices):
+            # One output per warp for all nine active expert down maps.
+            def flatten(name):
+                pieces = []
+                for q in matrices:
+                    w = getattr(q, name)
+                    pieces.append(w.transpose(-2, -1).contiguous().view(-1, w.shape[-2]))
+                return torch.cat(pieces, dim=0) if len(pieces) > 1 else pieces[0]
+
+            w = flatten("w_q")
+            # Each lane reads 16 contiguous bytes, one word from
+            # each of the four consecutive 256-input slices.
+            w = w.view(-1, 4, 32, 4).transpose(1, 2).contiguous()
+            put(w, flatten("scales"), flatten("zeros"))
+
+        def pack_pairs(*matrices):
+            # Two neighboring output channels share one MMA tile.
+            def flatten(name):
+                pieces = []
+                for q in matrices:
+                    w = getattr(q, name)
+                    pieces.append(w.view(w.shape[-2], -1, 2).transpose(0, 1))
+                return torch.cat(pieces, dim=0) if len(pieces) > 1 else pieces[0]
+
+            put(flatten("w_q"), flatten("scales"), flatten("zeros"))
+
+        def pack_gate_up(e):
+            # The last expert is the shared expert. Each channel pairs
+            # its gate and up weights so one warp can do the activation.
+            def paired(name):
+                a = torch.cat([getattr(e.gate, name), getattr(e.s_gate, name)], dim=0)
+                b = torch.cat([getattr(e.up, name), getattr(e.s_up, name)], dim=0)
+                return torch.stack([a.transpose(1, 2), b.transpose(1, 2)], dim=-1)
+
+            put(paired("w_q"), paired("scales"), paired("zeros"))
+
+        def norm_order(t):
+            # Match the four-element permutation used by the CUDA norm.
+            buf = t.view(-1, 2, 2).transpose(1, 2).contiguous()
+            self._storage.append(buf)
+            return buf.data_ptr()
+
+        for i, layer in enumerate(self.blocks):
+            a, e = layer.attn, layer.moe
+            ptrs.extend(
+                [layer.attn_norm.data_ptr(), layer.moe_norm.data_ptr(), norm_order(e.router.weight)]
+            )
+            if i < 3:
+                ptrs.extend([norm_order(a.beta_proj.weight), a.conv_w.data_ptr()])
+                pack_pairs(a.q_proj, a.k_proj, a.v_proj, a.g_proj)
+            else:
+                ptrs.extend([0, 0])
+                pack_pairs(a.q_proj, a.kv_a)
+            pack_pairs(a.o_proj)
+            pack_gate_up(e)
+            pack_down(e.down, e.s_down)
+
+        # K is read in the reverse direction (query absorption), V in
+        # the original direction, each independently per head.
+        kv = self.blocks[3].attn.kv_b
+        components = [t.view(-1, 32, 2, 128) for t in (kv.w_q, kv.scales, kv.zeros)]
+        put(*(t[:, :, 0].transpose(0, 1) for t in components))
+        put(*(t[:, :, 1].permute(1, 2, 0) for t in components))
+        # This immutable host descriptor is a kernel argument. It avoids
+        # copying a device pointer table at the start of each step.
+        self._weights = struct.pack(f"{len(ptrs)}Q", *ptrs)
+
+    def step(self, hidden, state):
+        """Consume one BF16 token and return its hidden vector and updated state.
+
+        State tensors must be contiguous on the model device. KDA's float
+        recurrent matrices are mutated. MLA grows its allocation in chunks.
+        """
+        device = hidden.device
+        if self._weights is None or device != self.blocks[0].attn_norm.device or not hidden.is_cuda:
+            raise ValueError("Place the model and inputs on the same CUDA device")
+        if (
+            hidden.dtype != torch.bfloat16
+            or hidden.shape != (2304,)
+            or not hidden.is_contiguous()
+            or hidden.data_ptr() % 4
+        ):
+            raise ValueError("Expected a 4-byte aligned, contiguous BF16 vector of length 2304")
+        mla = state[3]
+        old_kv, old_kr = mla["c_kv"], mla["k_rope"]
+        pos = old_kv.shape[0]
+        recurrent = [s[k] for s in state[:3] for k in ("S", "cq", "ck", "cv")]
+        # Check metadata before passing the raw pointers to CUDA.
+        for i, t in enumerate((*recurrent, old_kv, old_kr)):
+            if i >= 12:
+                shape, dtype = (pos, 512 if i == 12 else 64), torch.bfloat16
+            elif i % 4 == 0:
+                shape, dtype = (32, 128, 128), torch.float32
+            else:
+                shape, dtype = (3, 4096), torch.bfloat16
+            if (
+                t.device != device
+                or t.dtype != dtype
+                or t.shape != shape
+                or not t.is_contiguous()
+                or t.data_ptr() % (16 if i >= 12 else 4)
+            ):
+                raise ValueError(
+                    f"Invalid or misaligned state tensor {i}, expected contiguous {shape} {dtype} on {device}"
+                )
+        output = torch.empty_like(hidden)
+        # Only reuse the tail of the most recently returned cache. The
+        # megakernel copies history whenever the input or capacity changes.
+        cache = self._cache
+        if cache is None or old_kv is not cache[0] or old_kr is not cache[1] or pos == cache[2].shape[0]:
+            kv = old_kv.new_empty((pos + 256, 512))
+            kr = old_kr.new_empty((pos + 256, 64))
+        else:
+            kv, kr = cache[2:]
+        new_kv, new_kr = kv[: pos + 1], kr[: pos + 1]
+        tmp = torch.empty(self._ext.temporary(pos), dtype=torch.uint8, device=hidden.device)
+        windows = torch.empty((9, 3, 4096), device=hidden.device, dtype=hidden.dtype).unbind()
+        tensors = [hidden, output, tmp, *recurrent, *windows, old_kv, old_kr, kv, kr]
+        with torch.cuda.device(device):
+            self._ext.step(
+                self._weights,
+                [t.data_ptr() for t in tensors],
+                pos,
+                torch.cuda.current_stream().cuda_stream,
+            )
+        for i, row in enumerate(state[:3]):
+            row["cq"], row["ck"], row["cv"] = windows[3 * i : 3 * i + 3]
+        mla["c_kv"], mla["k_rope"] = new_kv, new_kr
+        self._cache = (new_kv, new_kr, kv, kr)
+        return output, state
