@@ -36,6 +36,13 @@
 #                                tolerances) applies on re-grade, and any agent
 #                                edit to the graded surface that survived the
 #                                in-session guard is reverted and reported.
+#   KBH_REGRADE_RACE_CHECK=1     after a passing check, replay check.py under
+#                                syncsan (scripts/race_check.py) and record the
+#                                racing pairs in result.json `race_check`.
+#                                `adversarial` also replays with stale values
+#                                and a control when pairs appear. Advisory:
+#                                never changes correct or peak_fraction. Off
+#                                by default (0); runs after benchmark.py.
 #
 # Writes into each result.json, preserving the contended originals:
 #   peak_fraction / correct / check_* / benchmark_*   <- clean values
@@ -61,6 +68,11 @@ fi
 GPU="${KBH_REGRADE_GPU:-0}"
 DRY="${KBH_REGRADE_DRY_RUN:-0}"
 CHECK_ONLY="${KBH_REGRADE_CHECK_ONLY:-0}"
+RACE_CHECK="${KBH_REGRADE_RACE_CHECK:-0}"
+case "$RACE_CHECK" in
+    0|1|adversarial) ;;
+    *) echo "FATAL: KBH_REGRADE_RACE_CHECK must be 0, 1 or adversarial" >&2; exit 2 ;;
+esac
 CHECK_TIMEOUT="${KBH_CHECK_TIMEOUT_SECONDS:-1800}"
 
 # Shared graded-surface digest (scripts/lib/graded_surface.py at the monorepo
@@ -426,6 +438,17 @@ if isinstance(old, (int, float)) and isinstance(new, (int, float)) and old:
 print("    correct=%s  peak %s -> %s%s%s" % (
     r["correct"], old, new, delta, "  [check-only]" if check_only else ""))
 PY
+
+    # Opt-in race check (scripts/race_check.py): check.py again under syncsan,
+    # with the caches the graded check just built. Advisory record only; it
+    # runs after timing so NVBit never shares the GPU with benchmark.py.
+    if [ "$RACE_CHECK" != "0" ] && [ "$CORRECT" = "true" ]; then
+        purge_untrusted_bytecode "$PROBLEM_DIR" || exit 3
+        RACE_MODE=pairs
+        [ "$RACE_CHECK" = "adversarial" ] && RACE_MODE=adversarial
+        python3 "$SCRIPT_DIR/race_check.py" "$PROBLEM_DIR" "$RUN_DIR" --mode "$RACE_MODE" \
+            || echo "    race check failed to run (exit $?); result.json unchanged"
+    fi
 
     # uv run recreates repo/.venv during regrade; drop it again so archives stay thin.
     # Thin workers receive the shared helper under this bench's scripts/lib.
