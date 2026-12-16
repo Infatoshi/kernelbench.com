@@ -34,6 +34,7 @@ AGENTS_FILES = (
 # If you diverge one on purpose, either sync it back or remove it here with a
 # DEVLOG entry recording the deliberate fork.
 SHARED_IDENTICAL = [
+    "scripts/extract_usage.py",
     "src/eval/correctness.py",
     "src/eval/timing.py",
     "src/eval/roofline.py",

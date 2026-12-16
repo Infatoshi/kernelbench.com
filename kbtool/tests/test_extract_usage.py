@@ -5,6 +5,7 @@ Each result event's `usage` covers only its own turn; the terminal result's
 undercounted multi-turn cells by up to 170x (2026-11-16 or-fable qwen4-max wave).
 """
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -76,4 +77,56 @@ def test_multiple_results_without_model_usage_are_summed(bench):
     assert _load(bench)._claude_or_kimi(events) == {
         "input_tokens": 60, "output_tokens": 4012, "cache_read_tokens": 3400,
         "cache_creation_tokens": 11, "reasoning_tokens": None, "total_cost_usd": 1.1,
+    }
+
+
+@pytest.mark.parametrize("bench", BENCHES)
+def test_pi_sums_assistant_message_end_usage(bench, tmp_path):
+    """pi `--mode json` emits one assistant `message_end` per turn; non-assistant messages are ignored."""
+    lines = [
+        {"type": "message_end", "message": {"role": "user", "usage": {"input": 999, "output": 999}}},
+        {"type": "message_end", "message": {
+            "role": "assistant",
+            "usage": {"input": 3464, "output": 251, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0}},
+        }},
+        {"type": "message_end", "message": {
+            "role": "assistant",
+            "usage": {"input": 120, "output": 400, "cacheRead": 3600, "cacheWrite": 15, "cost": {"total": 0}},
+        }},
+    ]
+    (tmp_path / "transcript.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    assert _load(bench).extract(tmp_path, "pi") == {
+        "input_tokens": 3584, "output_tokens": 651, "cache_read_tokens": 3600,
+        "cache_creation_tokens": 15, "reasoning_tokens": None, "total_cost_usd": None,
+    }
+
+
+@pytest.mark.parametrize("bench", BENCHES)
+def test_pi_handles_non_numeric_and_missing_assistant_events(bench, tmp_path):
+    mod = _load(bench)
+    (tmp_path / "transcript.jsonl").write_text(
+        json.dumps({"type": "message_end", "message": {"role": "user", "usage": {"input": 10}}}) + "\n"
+    )
+    assert mod.extract(tmp_path, "pi") == mod._empty()
+
+    (tmp_path / "transcript.jsonl").write_text(
+        json.dumps({"type": "message_end", "message": {
+            "role": "assistant",
+            "usage": {"input": "bad", "output": 42, "cacheRead": True, "cacheWrite": None, "cost": {"total": "bad"}},
+        }}) + "\n"
+    )
+    assert mod.extract(tmp_path, "pi") == {
+        "input_tokens": 0, "output_tokens": 42, "cache_read_tokens": 0,
+        "cache_creation_tokens": 0, "reasoning_tokens": None, "total_cost_usd": None,
+    }
+
+
+@pytest.mark.parametrize("bench", BENCHES)
+def test_lfm_opencode_uses_opencode_extractor(bench, tmp_path):
+    line = {"type": "step_finish", "part": {"tokens": {"input": 500, "output": 200, "reasoning": 50,
+                                                       "cache": {"read": 1000, "write": 20}}}}
+    (tmp_path / "transcript.jsonl").write_text(json.dumps(line) + "\n")
+    assert _load(bench).extract(tmp_path, "lfm-opencode") == {
+        "input_tokens": 500, "output_tokens": 200, "cache_read_tokens": 1000,
+        "cache_creation_tokens": 20, "reasoning_tokens": 50, "total_cost_usd": None,
     }
