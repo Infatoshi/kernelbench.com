@@ -8,25 +8,18 @@ import type { ModelIndex } from "./models"
 /** Current models shown on the homepage and in the model directory.
  * Historical model pages and run pages still load the full index. */
 const LIVE_MODEL_SLUGS = new Set([
-  "claude-fable-5",
-  "claude-fable-5-1",
   "claude-fable-5-2",
-  "claude-opus-5",
   "claude-opus-5-5",
   "claude-sonnet-5-5",
-  "deepseek-flash",
   "deepseek-v4.1-flash-1214",
   "gemini-4-carbon-high",
   "gemini-4-neon-xhigh",
   "glm-5.3",
   "global.amazon.ergo-1.0",
-  "gpt-6-astra-pro",
   "gpt-6.2-astra",
   "gpt-6.3-astra",
-  "kinetic-0715",
   "minimax-m4",
   "qwen4-max",
-  "qwen4-35b-a3b",
 ])
 
 /** Models with published cells that are deliberately off the homepage and
@@ -34,10 +27,14 @@ const LIVE_MODEL_SLUGS = new Set([
  * here or in LIVE_MODEL_SLUGS; scripts/check_publish_gates.py fails the
  * publish otherwise, so a fresh model cannot ship invisible again. */
 export const RETIRED_MODEL_SLUGS = new Set([
+  "claude-fable-5",
+  "claude-fable-5-1",
   "claude-haiku-5-5",
   "claude-opus-4-8",
+  "claude-opus-5",
   "claude-sonnet-5",
   "composer-2.5-fast",
+  "deepseek-flash",
   "deepseek-v4-flash-0731",
   "deepseek-v4-pro",
   "deepseek-v4.1-flash-1017",
@@ -45,6 +42,7 @@ export const RETIRED_MODEL_SLUGS = new Set([
   "gemini-4-argon-high",
   "glm-5.2",
   "gpt-5.6-sol",
+  "gpt-6-astra-pro",
   "gpt-6-luna",
   "gpt-6-sol",
   "gpt-6.1-sol",
@@ -54,6 +52,7 @@ export const RETIRED_MODEL_SLUGS = new Set([
   "hy3",
   "inkling",
   "k3.1-pro",
+  "kinetic-0715",
   "kinetic-0715-1m",
   "longcat-2.0",
   "minimax-m3",
@@ -61,6 +60,7 @@ export const RETIRED_MODEL_SLUGS = new Set([
   "ox-alpha",
   "qwen3.8-max",
   "qwen3.8-max-preview",
+  "qwen4-35b-a3b",
 ])
 
 // No module-level cache: Next dev (and prod workers) keep one module graph per

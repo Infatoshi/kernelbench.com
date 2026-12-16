@@ -133,33 +133,22 @@ function displayName(modelId: string): string {
 }
 
 const LIVE_MODEL_IDS = new Set([
-  "anthropic/claude-fable-5",
-  "anthropic/claude-fable-5-1",
-  "anthropic/claude-opus-5",
-  "claude-fable-5",
-  "claude-fable-5-1",
   "claude-fable-5-2",
-  "claude-opus-5",
   "claude-opus-5-5",
   "claude-sonnet-5-5",
-  "deepseek-flash",
   "deepseek-v4.1-flash-1214",
   "deepseek/deepseek-v4.1-flash-1214",
   "gemini-4-carbon-high",
   "gemini-4-neon-xhigh",
   "glm-5.3",
   "global.amazon.ergo-1.0",
-  "gpt-6-astra-pro",
-  "openai/gpt-6-astra-pro",
   "gpt-6.2-astra",
   "openai/gpt-6.2-astra",
   "gpt-6.3-astra",
   "openai/gpt-6.3-astra",
-  "kinetic-0715",
   "minimax/minimax-m4",
   "qwen4-max",
   "qwen/qwen4-max",
-  "qwen/qwen4-35b-a3b",
 ])
 
 /** Keep charts on the same current-model roster as the homepage. */
