@@ -789,6 +789,37 @@ case "$HARNESS" in
         case "$OR_FABLE_MODEL" in
             qwen/qwen4-max) export DISABLE_PROMPT_CACHING="${DISABLE_PROMPT_CACHING:-1}" ;;
         esac
+        OR_PROVIDER_PROXY_PID=""
+        if [ -n "${KBH_OR_PROVIDER:-}" ]; then
+            OR_PROXY_SCRIPT="$REPO_ROOT/../../scripts/lib/or_provider_proxy.py"
+            [ -f "$OR_PROXY_SCRIPT" ] || OR_PROXY_SCRIPT="$REPO_ROOT/scripts/lib/or_provider_proxy.py"
+            if [ ! -f "$OR_PROXY_SCRIPT" ]; then
+                echo "STOP: or_provider_proxy.py not found (monorepo or bench-local scripts/lib)" >&2
+                exit 1
+            fi
+            OR_PROXY_LOG="$RUN_DIR/or_provider_proxy.log"
+            OR_PROXY_CLEAN_PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -vx "$RUN_DIR/bin" | paste -sd: -)"
+            OR_PROXY_PYTHON="$(PATH="$OR_PROXY_CLEAN_PATH" command -v python3 || echo /usr/bin/python3)"
+            KBH_GPU_LOCK_HELD=1 OR_PROXY_UPSTREAM="$OR_FABLE_BASE_URL" "$OR_PROXY_PYTHON" "$OR_PROXY_SCRIPT" 0 "$KBH_OR_PROVIDER" \
+                > /dev/null 2> "$OR_PROXY_LOG" &
+            OR_PROVIDER_PROXY_PID=$!
+            OR_PROXY_URL=""
+            for _ in $(seq 1 100); do
+                if ! kill -0 "$OR_PROVIDER_PROXY_PID" 2>/dev/null; then
+                    echo "or-provider proxy exited before startup; see $OR_PROXY_LOG" >&2
+                    exit 1
+                fi
+                OR_PROXY_URL="$(grep -oE 'http://127\.0\.0\.1:[0-9]+' "$OR_PROXY_LOG" | tail -1 || true)"
+                [ -n "$OR_PROXY_URL" ] && break
+                sleep 0.1
+            done
+            if [ -z "$OR_PROXY_URL" ]; then
+                echo "Timed out waiting for or-provider proxy; see $OR_PROXY_LOG" >&2
+                exit 1
+            fi
+            OR_FABLE_BASE_URL="$OR_PROXY_URL"
+            echo "or-fable: OpenRouter provider pinned to '$KBH_OR_PROVIDER' via $OR_PROXY_URL"
+        fi
         # Effort is forwarded (Opus convention is --effort max); callers that
         # pass no effort keep the previous no-flag behaviour.
         OR_FABLE_EFFORT_ARG=()
@@ -820,6 +851,10 @@ case "$HARNESS" in
                 --add-dir "$PROBLEM_DIR" \
                 -p "$PROMPT" ) \
             > "$LOG_FILE" 2> "$STDERR_FILE" || HARNESS_EXIT=$?
+        if [ -n "$OR_PROVIDER_PROXY_PID" ]; then
+            kill "$OR_PROVIDER_PROXY_PID" 2>/dev/null || true
+            wait "$OR_PROVIDER_PROXY_PID" 2>/dev/null || true
+        fi
         ;;
 
     longcat-claude)

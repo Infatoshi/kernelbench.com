@@ -6,6 +6,15 @@ benchmark. Per-benchmark journals live in `benchmarks/<bench>/DEVLOG.md`;
 
 ---
 
+## 2026-12-15 - DeepSeek V4.1 Flash (1214) (`or-fable`, `max`, pinned `provider=deepseek`) release
+
+Added `KBH_OR_PROVIDER` support to `benchmarks/mega/scripts/run_hard.sh` (matching `scripts/lib/run_harness.sh`) so both Mega and CUDA pin OpenRouter's `or-fable` Anthropic route to first-party DeepSeek (`provider=deepseek`) rather than third-party MXFP4/FP4 hosts. Ran `deepseek/deepseek-v4.1-flash-1214` at `max` reasoning effort across all four canonical RTX PRO 6000 cells on Tetra GPUs 0 to 3 (one dedicated GPU per cell, sequential isolated regrade on quiet GPU 0) with full code, trace, and live-GPU audits:
+
+- Mega 02 Kimi-Linear Decode (`20261215_153258`): 24.2979x, `clean`, #1 open-weight model on Mega (up from fail on 1017 and +61.5% over 0910 at 15.05x; single-launch persistent cooperative `kimi_kernel` using two-part residual INT8 activation quantization + `__dp4a` int4 GEMVs and 3-stage `cp.async` WMMA MLA; 6/6 single-kernel profiler events, 100x outlier `cos=0.999921`).
+- CUDA 01 Fused MoE (`20261215_153328`): 0.1052, `clean`, full BF16 weights with SM120 2D/3D TMA + `mbarrier` + `mma.sync` persistent grouped MoE + `red.global.add.noftz.f16x2` (ahead of Opus 5.5 0.1036 and DeepSeek 1017 0.0965; 8x stress `cos=0.999996`).
+- CUDA 02 DeepSeek NSA (`20261215_153358`): 1.5174 (0.0650 ms geomean), `interesting`, new #1 overall (+11.4% over Sonnet 5.5 1.3619, +12.3% over Neon 1.3506, +33.5% over GPT-6.3 Astra 1.1365, 4.1x over DeepSeek 1017 0.3705; 3-plane BF16 `ksum` + inverted block-centric persistent work-stealing `k_block_attend` + 4x-prescaled FP8 E4M3 partial-O staging + CUDA Graph; same-buffer overwrite with active graph `cos(s1,s2)=-0.0054`, `cos(ref,sol)=0.999646`).
+- CUDA 03 MegaQwen Decode (`20261215_153428`): 0.0847, `interesting`, new #1 valid score overall (12,317 / 7,935 / 3,228 / 1,018 tok/s at 2k / 8k / 32k / 128k; single-launch persistent cooperative megakernel with INT8 K-cache + 12-bit V-cache and full online softmax; live needle-in-a-haystack probe retains 99.98% amplitude at 32k with `cos(delta)=0.999937`).
+
 ## 2026-12-11 - GPT-6.3 Astra (`persistent`, Codex CLI 0.177.3) release and `service_tier="default"` runner fix
 
 Upgraded Tetra's `@openai/codex` from 0.176.0 to 0.177.3 (0.176.0 rejects `gpt-6.3-astra` on ChatGPT Pro OAuth) and pinned `-c 'service_tier="default"'` in `scripts/lib/run_harness.sh` and `benchmarks/mega/scripts/run_hard.sh` so Codex sweeps do not burn 2x quota when a host sets global `service_tier = "fast"`. Ran GPT-6.3 Astra at `persistent` reasoning effort (new top tier above `max` and `ultra`) across all four canonical RTX PRO 6000 cells on Tetra (Mega 02 on GPU 1, CUDA 01 to 03 on GPU 3) with sequential isolated regrades and full code/trace/live-GPU audits:
