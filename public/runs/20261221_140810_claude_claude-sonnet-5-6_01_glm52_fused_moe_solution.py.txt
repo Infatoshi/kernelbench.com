@@ -1,0 +1,840 @@
+"""Fused GLM-5.2 MoE layer in raw CUDA for RTX PRO 6000 Blackwell (SM120).
+
+Layer: E=256 routed experts (top-8) plus n_shared always-on experts, bf16.
+    h = silu(x @ gate.T) * (x @ up.T);  y = h @ down.T
+    out[t] = sum_shared y_s[t] + sum_k weight[t,k] * y_{e_k}[t]
+
+Large T (memory/compute bound), one launch chain on the caller's stream:
+  group_kernel   counting sort of (token, expert) slots and one work descriptor
+                 per (expert, feature block, token chunk)
+  gemm_kernel    persistent CTAs, one per SM, that drain the descriptor list.
+                 Two producer warps feed a 3-stage SMEM ring (one claims work
+                 and issues the TMA tensor copies, both split the cp.async row
+                 gathers); eight consumer warps run mma.sync m16n8k16. Gate/up
+                 and down items share the queue; a down item waits (acquire)
+                 until its expert's gate/up items have released h.
+  reduce_kernel  weighted sum of per-slot outputs
+
+Decode microbatches (T <= 4) use a two-kernel matrix-vector path instead.
+"""
+import hashlib
+
+import torch
+from torch import nn
+from torch.utils.cpp_extension import load_inline
+
+_DECL = r"""
+#include <torch/extension.h>
+torch::Tensor moe_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor wts, torch::Tensor w1r,
+                          torch::Tensor w2r, torch::Tensor w1s, torch::Tensor w2s);
+"""
+
+_CUDA = r"""
+// Fused GLM-5.2 MoE layer for SM120.
+//   large T: GPU grouping -> persistent grouped GEMM with a warp-specialized pipeline
+//            (producer warps: claim + dependency + TMA/cp.async; 8 consumer warps: mma.sync) -> reduce
+//   small T: two-stage GEMV (gate/up + silu, then weighted down projection)
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+#include <cuda.h>
+#include <cstdint>
+
+
+namespace glm {
+
+
+constexpr int TM = 128;                // max tokens per work item
+constexpr int FB = 128;                // weight-tile rows per work item
+constexpr int KC = 64;                 // K chunk, elements
+constexpr int RB = KC * 2;             // SMEM row bytes (= TMA swizzle span)
+constexpr int RCH = RB / 16;           // 16-byte pieces per row
+constexpr int WB = FB * RB;            // weight tile bytes
+constexpr int XB = TM * RB;            // activation tile bytes
+constexpr int SB = WB + XB;
+constexpr int HDR = 2048;              // barriers, stage info, producer hand-over, token lists
+constexpr int SMEM_MAX = 101376;
+constexpr int STAGES = (SMEM_MAX - HDR - 1024) / SB < 6 ? (SMEM_MAX - HDR - 1024) / SB : 6;
+static_assert(STAGES >= 2, "item does not fit shared memory twice");
+constexpr int SMEM_BYTES = HDR + 1024 + STAGES * SB;  // header + alignment + stages
+constexpr int NMW = FB / 64;          // m16 token tiles per consumer warp
+constexpr int NTH = 8 / NMW;           // token groups (the 128 tokens of a chunk are 8 m16 tiles)
+constexpr int NFH = FB / 64;           // feature groups (64 features per consumer warp)
+constexpr int NCONS = NTH * NFH;       // consumer warps
+constexpr int NPROD = 2;          // producer warps (they share the x-row gather)
+constexpr int NTHREADS = (NCONS + NPROD) * 32;
+constexpr int SMALL_T = 4;             // decode microbatch: GEMV path
+
+// ------------------------------------------------------------------ PTX helpers
+__device__ __forceinline__ uint32_t su32(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void mbar_init(uint64_t* m, uint32_t n) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(m)), "r"(n) : "memory");
+}
+__device__ __forceinline__ void mbar_expect(uint64_t* m, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(m)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void mbar_arrive(uint64_t* m) {
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su32(m)) : "memory");
+}
+__device__ __forceinline__ void mbar_wait(uint64_t* m, uint32_t phase) {
+  uint32_t done = 0;
+  do {
+    asm volatile("{\n\t.reg .pred p;\n\tmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n\tselp.b32 %0, 1, 0, p;\n\t}"
+                 : "=r"(done)
+                 : "r"(su32(m)), "r"(phase)
+                 : "memory");
+  } while (!done);
+}
+// Arrive on the barrier when all cp.async issued so far by this thread have completed.
+__device__ __forceinline__ void tma3(uint32_t dst, const CUtensorMap* map, uint64_t* m, int x, int y, int z) {
+  asm volatile(
+      "cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
+      ::"r"(dst), "l"(map), "r"(x), "r"(y), "r"(z), "r"(su32(m))
+      : "memory");
+}
+__device__ __forceinline__ void tma2(uint32_t dst, const CUtensorMap* map, uint64_t* m, int x, int y) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+      ::"r"(dst), "l"(map), "r"(x), "r"(y), "r"(su32(m))
+      : "memory");
+}
+__device__ __forceinline__ void cp16(uint32_t dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
+}
+__device__ __forceinline__ void ldm4(uint32_t* r, uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+__device__ __forceinline__ void mma(float* d, const uint32_t* a, const uint32_t b0, const uint32_t b1) {
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint16_t f2bf(float f) {
+  uint32_t u = __float_as_uint(f);
+  u += 0x7fffu + ((u >> 16) & 1u);  // round-to-nearest-even
+  return static_cast<uint16_t>(u >> 16);
+}
+__device__ __forceinline__ float bf2f(uint16_t h) { return __uint_as_float(static_cast<uint32_t>(h) << 16); }
+__device__ __forceinline__ float silu_f(float x) { return x / (1.0f + __expf(-x)); }
+__device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
+  return static_cast<uint32_t>(f2bf(lo)) | (static_cast<uint32_t>(f2bf(hi)) << 16);
+}
+__device__ __forceinline__ int ld_acquire(const int* p) {
+  int v;
+  asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+__device__ __forceinline__ void red_release(int* p, int v) {
+  asm volatile("red.release.gpu.global.add.s32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void cp_mbar_arrive_noinc(uint64_t* m) {
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su32(m)) : "memory");
+}
+__device__ __forceinline__ void producer_sync() {  // named barrier over the producer warps
+  asm volatile("bar.sync 1, %0;" ::"r"(32 * NPROD) : "memory");
+}
+
+// 4x4 transpose of packed bf16 pairs across the four lanes of a group (lane & ~3 .. lane | 3):
+// afterwards a[i] holds what lane i of the group had in a[lane & 3].
+__device__ __forceinline__ void transpose4(uint32_t (&a)[4], int t4) {
+  uint32_t r0 = __shfl_xor_sync(0xffffffffu, (t4 & 1) ? a[0] : a[1], 1);
+  uint32_t r1 = __shfl_xor_sync(0xffffffffu, (t4 & 1) ? a[2] : a[3], 1);
+  if (t4 & 1) { a[0] = r0; a[2] = r1; } else { a[1] = r0; a[3] = r1; }
+  r0 = __shfl_xor_sync(0xffffffffu, (t4 & 2) ? a[0] : a[2], 2);
+  r1 = __shfl_xor_sync(0xffffffffu, (t4 & 2) ? a[1] : a[3], 2);
+  if (t4 & 2) { a[0] = r0; a[1] = r1; } else { a[2] = r0; a[3] = r1; }
+}
+
+// ------------------------------------------------------------------ grouping
+// Work item descriptor (one feature block x one token chunk of one expert).
+struct __align__(16) Desc {
+  int code;    // expert*2 + stage (0: gate/up, 1: down)
+  int fblk;    // feature block
+  int slot0;   // first slot of this token chunk
+  int nch;     // tokens in chunk (<= TM)
+  int n1need;  // stage-1 items of this expert (dependency count)
+  int tokbase; // shared experts: token index of slot0
+  int pad0, pad1;
+};
+
+constexpr int MAXENT = 1024;  // schedule entries (2 * (E + n_shared) <= 1024)
+
+__global__ void group_kernel(const long long* __restrict__ ids, int ne, int E, int nsh, int T,
+                             int* count, int* offset, int* fill, int* perm, int* inv,
+                             Desc* desc, int* meta, int* done1, int lag, int nfb1, int nfb2) {
+  const int tid = threadIdx.x, nt = blockDim.x;
+  const int ntot = E + nsh;
+  __shared__ int scnt[512], soff[512];
+  __shared__ int sstart[MAXENT + 1], scode[MAXENT];
+  __shared__ int nent_s, items_s;
+  for (int e = tid; e < ntot; e += nt) { count[e] = 0; done1[e] = 0; }
+  __syncthreads();
+  for (int i = tid; i < ne; i += nt) atomicAdd(&count[static_cast<int>(ids[i])], 1);
+  __threadfence();
+  __syncthreads();
+  for (int e = tid; e < E; e += nt) scnt[e] = count[e];
+  __syncthreads();
+  if (tid == 0) {
+    int s = 0;
+    for (int e = 0; e < E; e++) { soff[e] = s; s += scnt[e]; }
+    for (int j = 0; j < nsh; j++) { soff[E + j] = s; scnt[E + j] = T; s += T; }
+    soff[ntot] = s;
+    // Expert order: shared first, then routed; skip empty experts.
+    // Stage-2 entries trail stage-1 entries by `lag` experts so h is ready (and L2 hot).
+    int items = 0, nent = 0, p1 = 0, p2 = 0, n1done = 0, n2done = 0;
+    auto ord = [&](int p) { return p < nsh ? E + p : p - nsh; };
+    while (p1 < ntot || p2 < ntot) {
+      if (p1 < ntot) {
+        int e = ord(p1++);
+        if (scnt[e] > 0) {
+          sstart[nent] = items; scode[nent] = e * 2; nent++;
+          items += nfb1 * ((scnt[e] + TM - 1) / TM);
+          n1done++;
+        }
+      }
+      while (p2 < ntot && (n1done - n2done > lag || p1 >= ntot)) {
+        int e = ord(p2++);
+        if (scnt[e] > 0) {
+          sstart[nent] = items; scode[nent] = e * 2 + 1; nent++;
+          items += nfb2 * ((scnt[e] + TM - 1) / TM);
+          n2done++;
+        }
+        if (p1 < ntot) break;
+      }
+    }
+    sstart[nent] = items;
+    nent_s = nent;
+    items_s = items;
+    meta[0] = items;
+    meta[1] = nent;
+    meta[2] = 0;
+  }
+  __syncthreads();
+  for (int e = tid; e < ntot; e += nt) { offset[e] = soff[e]; fill[e] = soff[e]; if (e >= E) count[e] = scnt[e]; }
+  const int nitems = items_s, nent = nent_s;
+  for (int it = tid; it < nitems; it += nt) {
+    int lo = 0, hi = nent;
+    while (hi - lo > 1) {
+      int mid = (lo + hi) >> 1;
+      if (sstart[mid] <= it) lo = mid; else hi = mid;
+    }
+    const int code = scode[lo], e = code >> 1;
+    const int n = scnt[e], nchunk = (n + TM - 1) / TM;
+    const int fi = it - sstart[lo];
+    const int fblk = fi / nchunk, ct = fi % nchunk;
+    const int per = ((n + 16 * nchunk - 1) / (16 * nchunk)) * 16;  // whole m16 tiles
+    const int s0 = min(n, ct * per), s1 = min(n, s0 + per);
+    Desc d;
+    d.code = code; d.fblk = fblk; d.slot0 = soff[e] + s0; d.nch = s1 - s0;
+    d.n1need = nfb1 * nchunk; d.tokbase = s0; d.pad0 = 0; d.pad1 = 0;
+    desc[it] = d;
+  }
+  __threadfence();
+  __syncthreads();
+  // Scatter into expert order. Returning atomics are batched so 8 stay in flight per thread.
+  for (int i0 = tid; i0 < ne; i0 += 8 * nt) {
+    int e[8], j[8];
+#pragma unroll
+    for (int q = 0; q < 8; q++) e[q] = (i0 + q * nt < ne) ? static_cast<int>(ids[i0 + q * nt]) : -1;
+#pragma unroll
+    for (int q = 0; q < 8; q++) j[q] = (e[q] >= 0) ? atomicAdd(&fill[e[q]], 1) : -1;
+#pragma unroll
+    for (int q = 0; q < 8; q++)
+      if (j[q] >= 0) { perm[j[q]] = i0 + q * nt; inv[i0 + q * nt] = j[q]; }
+  }
+}
+
+// ------------------------------------------------------------------ grouped GEMM
+// Per-stage message from the producer warp to the consumer warps.
+struct __align__(16) StageInfo {
+  int code, fblk, slot0, nch;  // code < 0: terminate
+  int c, nc, pad0, pad1;       // chunk index, chunks in this item
+};
+
+// Row swizzle of a RB-byte row in units of 16-byte pieces (TMA SWIZZLE_128B / SWIZZLE_64B).
+__device__ __forceinline__ int swz(int r) { return KC == 64 ? (r & 7) : ((r >> 1) & 3); }
+
+// One K chunk (KC/16 k16 steps) for one warp: D[token][feature] = X @ W^T.
+// NM m16 token tiles (astep bytes apart) x 8 n8 feature tiles. A fragments come from X, B from W.
+template <int NM>
+__device__ __forceinline__ void chunk_mma(float (*acc)[8][4], uint32_t a0lane, uint32_t astep,
+                                          uint32_t b0lane, const int* nrow) {
+#pragma unroll
+  for (int s = 0; s < KC / 16; s++) {
+    const uint32_t kx = s * 32;
+    uint32_t b[4][4];
+#pragma unroll
+    for (int q = 0; q < 4; q++) ldm4(b[q], (b0lane + nrow[q] * RB) ^ kx);
+#pragma unroll
+    for (int m = 0; m < NM; m++) {
+      uint32_t a[4];
+      ldm4(a, (a0lane + m * astep) ^ kx);
+#pragma unroll
+      for (int q = 0; q < 4; q++) {
+        mma(acc[m][2 * q], a, b[q][0], b[q][1]);
+        mma(acc[m][2 * q + 1], a, b[q][2], b[q][3]);
+      }
+    }
+  }
+}
+
+// Weight tile rows of a work item: gate/up takes FB/2 gate rows and FB/2 up rows, down takes FB rows.
+struct WeightRef {
+  int row0, row1, ew;
+  bool routed;
+};
+__device__ __forceinline__ WeightRef weight_ref(const Desc& d, int E, int I) {
+  const int e = d.code >> 1, stage = d.code & 1;
+  WeightRef r;
+  r.routed = e < E;
+  r.ew = r.routed ? e : e - E;
+  r.row0 = stage == 0 ? (FB / 2) * d.fblk : FB * d.fblk;
+  r.row1 = stage == 0 ? I + (FB / 2) * d.fblk : FB * d.fblk + FB / 2;
+  return r;
+}
+
+struct GemmArgs {
+  const uint16_t* x;
+  uint16_t* h;
+  uint16_t* part;
+  const int* perm;
+  const Desc* descs;
+  int* meta;
+  int* done1;
+  int E, topk, H, I;
+  const uint16_t* wbase[4];  // w1_routed, w1_shared, w2_routed, w2_shared
+};
+
+__global__ void __launch_bounds__(NTHREADS, 1)
+gemm_kernel(const __grid_constant__ CUtensorMap w1r, const __grid_constant__ CUtensorMap w1s,
+            const __grid_constant__ CUtensorMap w2r, const __grid_constant__ CUtensorMap w2s,
+            const __grid_constant__ CUtensorMap hmap, const __grid_constant__ GemmArgs g) {
+  extern __shared__ __align__(128) char raw[];
+  uint64_t* full = reinterpret_cast<uint64_t*>(raw);              // STAGES barriers
+  uint64_t* empty = reinterpret_cast<uint64_t*>(raw + 64);        // STAGES barriers
+  StageInfo* sinfo = reinterpret_cast<StageInfo*>(raw + 128);     // STAGES messages
+  Desc* pdesc = reinterpret_cast<Desc*>(raw + 384);               // [2]: item handed to the producers
+  int* stok = reinterpret_cast<int*>(raw + 512);                  // [2][TM]: token ids of its rows
+  char* stbase = reinterpret_cast<char*>((reinterpret_cast<uintptr_t>(raw) + HDR + 1023) & ~uintptr_t(1023));
+  const uint32_t stb = su32(stbase);
+
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  if (tid == 0) {
+    for (int s = 0; s < STAGES; s++) {
+      mbar_init(&full[s], 1 + 32 * NPROD);  // leader arrival + one per producer thread
+      mbar_init(&empty[s], NCONS);
+    }
+  }
+  __syncthreads();
+
+
+  if (warp >= NCONS) {
+    // ======================================================= producer warps
+    // Warp 0 of the group (the leader) claims work, tracks dependencies and issues the TMA copies.
+    // The x-row gather of gate/up chunks is split between all producer warps: one warp alone cannot
+    // issue cp.async fast enough to feed the consumers.
+    const int pw = warp - NCONS;
+    const int total = g.meta[0];
+    unsigned gc = 0;  // chunks issued (advances identically on every producer warp)
+    // Latency hiding: the next item's index, descriptor and dependency counter are
+    // requested in the middle of the current item, so the loads are complete when needed.
+    int cur = total, predone = 0;
+    Desc d, dn;
+    d.code = 0; d.fblk = 0; d.slot0 = 0; d.nch = 0; d.n1need = 0; d.tokbase = 0; d.pad0 = 0; d.pad1 = 0;
+    if (pw == 0) {
+      if (lane == 0) cur = atomicAdd(&g.meta[2], 1);
+      cur = __shfl_sync(0xffffffffu, cur, 0);
+      if (cur < total) d = g.descs[cur];
+    }
+    for (int item = 0;; item ^= 1) {  // item parity selects the double-buffered hand-over slots
+      int pend = 0, nxt = total;
+      if (pw == 0) {
+        if (cur < total) {
+          if (lane == 0) pend = atomicAdd(&g.meta[2], 1);
+          const int e = d.code >> 1;
+          if (d.code & 1) {
+            if (lane == 0 && predone < d.n1need * NCONS) {
+              while (ld_acquire(g.done1 + e) < d.n1need * NCONS) __nanosleep(64);
+            }
+            __syncwarp();
+            asm volatile("fence.proxy.async;" ::: "memory");
+          } else {
+            // token index of every row of this chunk (scattered rows of x)
+            for (int r = lane; r < d.nch; r += 32)
+              stok[item * TM + r] = e < g.E ? g.perm[d.slot0 + r] / g.topk : d.tokbase + r;
+          }
+        } else {
+          d.code = -1;
+        }
+        predone = 0;  // the prefetched value belonged to this item only
+        if (lane == 0) pdesc[item] = d;
+      }
+      producer_sync();
+      const Desc w = pdesc[item];
+      if (w.code < 0) break;
+      const int stage = w.code & 1;
+      const WeightRef wr = weight_ref(w, g.E, g.I);
+      const CUtensorMap* wmap = stage == 0 ? (wr.routed ? &w1r : &w1s) : (wr.routed ? &w2r : &w2s);
+      const int nc = (stage == 0 ? g.H : g.I) / KC;
+      const int* rows = stok + item * TM;
+      for (int c = 0; c < nc; c++, gc++) {
+        const int stg = gc % STAGES;
+        const unsigned use = gc / STAGES;
+        if (use > 0) mbar_wait(&empty[stg], (use - 1) & 1);
+        const uint32_t wb = stb + stg * SB, xb = wb + WB;
+        const int k0 = c * KC;
+        if (pw == 0 && lane == 0) {
+          StageInfo si;
+          si.code = w.code; si.fblk = w.fblk; si.slot0 = w.slot0; si.nch = w.nch;
+          si.c = c; si.nc = nc; si.pad0 = 0; si.pad1 = 0;
+          sinfo[stg] = si;
+        }
+        if (stage == 0) {
+          // gather the x rows: each warp instruction covers whole RB-byte rows
+          for (int q = pw; q < TM / (32 / RCH); q += NPROD) {
+            const int r = lane / RCH + (32 / RCH) * q, cl = lane % RCH;
+            if (r < w.nch)
+              cp16(xb + r * RB + ((cl ^ swz(r)) << 4), g.x + (size_t)rows[r] * g.H + k0 + cl * 8);
+          }
+        }
+        cp_mbar_arrive_noinc(&full[stg]);
+        if (pw == 0) {
+          if (lane == 0) {
+            if (stage == 0) {
+              mbar_expect(&full[stg], WB);
+              tma3(wb, wmap, &full[stg], k0, wr.row0, wr.ew);
+              tma3(wb + WB / 2, wmap, &full[stg], k0, wr.row1, wr.ew);
+            } else {
+              mbar_expect(&full[stg], WB + XB);
+              tma3(wb, wmap, &full[stg], k0, wr.row0, wr.ew);
+              tma3(wb + WB / 2, wmap, &full[stg], k0, wr.row1, wr.ew);
+              tma2(xb, &hmap, &full[stg], k0, w.slot0);
+            }
+          }
+          if (c == (nc > 1 ? 1 : 0)) {  // every item must pick up the index it claimed
+            nxt = __shfl_sync(0xffffffffu, pend, 0);
+            if (nxt < total) dn = g.descs[nxt];
+          }
+          if (c == 8 && lane == 0 && nxt < total && (dn.code & 1))
+            predone = ld_acquire(g.done1 + (dn.code >> 1));
+        }
+      }
+      if (pw == 0) { cur = nxt; d = dn; }
+    }
+    // tell the consumers to stop
+    const int stg = gc % STAGES;
+    const unsigned use = gc / STAGES;
+    if (use > 0) mbar_wait(&empty[stg], (use - 1) & 1);
+    if (pw == 0 && lane == 0) sinfo[stg].code = -1;
+    cp_mbar_arrive_noinc(&full[stg]);
+    if (pw == 0 && lane == 0) mbar_arrive(&full[stg]);  // release: makes sinfo visible
+  } else {
+    // ======================================================= consumer warps
+    const int fh = warp % NFH, th = warp / NFH;
+    const int grp = lane >> 2, t4 = lane & 3;
+    const int li = lane >> 3, l7 = lane & 7, sw = swz(l7);
+    // A (tokens): m16 tiles th + NTH*m (m < NMW), i.e. rows 16*th + [0,16) then every astep bytes.
+    const uint32_t arel = (l7 + 8 * (li & 1) + 16 * th) * RB + (((li >> 1) ^ sw) << 4);
+    constexpr uint32_t astep = 16 * NTH * RB;
+    // B (features): two n8 tiles per ldmatrix.x4: rows r + [0,8) and r + 8 + [0,8)
+    const uint32_t brel = (l7 + 8 * (li >> 1)) * RB + (((li & 1) ^ sw) << 4);
+    float acc[NMW][8][4];
+    int nm = 0;
+    int nrow[4] = {0, 0, 0, 0};
+    for (unsigned gc = 0;; gc++) {
+      const int stg = gc % STAGES;
+      mbar_wait(&full[stg], (gc / STAGES) & 1);
+      const StageInfo si = sinfo[stg];
+      if (si.code < 0) break;
+      const int stage = si.code & 1;
+      if (si.c == 0) {
+        const int mt = (si.nch + 15) >> 4;  // m16 token tiles in this chunk
+        nm = (mt - th + NTH - 1) / NTH;     // tiles th + NTH*m < mt
+        nm = nm < 0 ? 0 : (nm > NMW ? NMW : nm);
+        if (stage == 0) {  // gate rows [0, FB/2), up rows [FB/2, FB) (same feature index)
+          nrow[0] = 32 * fh; nrow[1] = 32 * fh + 16; nrow[2] = FB / 2 + 32 * fh; nrow[3] = FB / 2 + 32 * fh + 16;
+        } else {
+          nrow[0] = 64 * fh; nrow[1] = 64 * fh + 16; nrow[2] = 64 * fh + 32; nrow[3] = 64 * fh + 48;
+        }
+#pragma unroll
+        for (int m = 0; m < NMW; m++)
+#pragma unroll
+          for (int n = 0; n < 8; n++)
+#pragma unroll
+            for (int k = 0; k < 4; k++) acc[m][n][k] = 0.f;
+      }
+      const uint32_t wb = stb + stg * SB, xb = wb + WB;
+      switch (nm) {
+        case 2: chunk_mma<2>(acc, xb + arel, astep, wb + brel, nrow); break;
+        case 1: chunk_mma<1>(acc, xb + arel, astep, wb + brel, nrow); break;
+        default: break;
+      }
+      __syncwarp();
+      if (lane == 0) mbar_arrive(&empty[stg]);
+
+      if (si.c == si.nc - 1) {
+        // ---------- epilogue: D[token][feature] goes from registers to global memory.
+        // A 4x4 transpose inside each 4-lane group gives every thread 16 contiguous bytes (8 features),
+        // so each warp store instruction writes whole 32-byte sectors instead of scattered bf16 pairs.
+        const int slot0 = si.slot0, nch = si.nch, fblk = si.fblk;
+#pragma unroll
+        for (int m = 0; m < NMW; m++) {
+          if (m >= nm) continue;
+          const int tok0 = 16 * (th + NTH * m) + grp;
+#pragma unroll
+          for (int q = 0; q < 2; q++) {
+            const int r = tok0 + 8 * q;
+            if (stage == 0) {  // h = silu(gate) * up: gate in n8 tiles 0..3, up in 4..7
+              uint32_t v[4];
+#pragma unroll
+              for (int n = 0; n < 4; n++)
+                v[n] = pack_bf16(silu_f(acc[m][n][2 * q]) * acc[m][n + 4][2 * q],
+                                 silu_f(acc[m][n][2 * q + 1]) * acc[m][n + 4][2 * q + 1]);
+              transpose4(v, t4);
+              if (r < nch)
+                *reinterpret_cast<uint4*>(g.h + (size_t)(slot0 + r) * g.I + (FB / 2) * fblk + 32 * fh + 8 * t4) =
+                    make_uint4(v[0], v[1], v[2], v[3]);
+            } else {
+              uint32_t lo[4], hi[4];
+#pragma unroll
+              for (int n = 0; n < 4; n++) {
+                lo[n] = pack_bf16(acc[m][n][2 * q], acc[m][n][2 * q + 1]);
+                hi[n] = pack_bf16(acc[m][n + 4][2 * q], acc[m][n + 4][2 * q + 1]);
+              }
+              transpose4(lo, t4);
+              transpose4(hi, t4);
+              if (r < nch) {
+                uint16_t* prow = g.part + (size_t)(slot0 + r) * g.H + FB * fblk + 64 * fh + 8 * t4;
+                *reinterpret_cast<uint4*>(prow) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+                *reinterpret_cast<uint4*>(prow + 32) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+              }
+            }
+          }
+        }
+        if (stage == 0) {
+          __syncwarp();
+          if (lane == 0) red_release(g.done1 + (si.code >> 1), 1);
+        }
+      }
+    }
+  }
+}
+
+// ------------------------------------------------------------------ small-T (decode) GEMV path
+__device__ __forceinline__ float dot8(const uint4 a, const uint4 b) {
+  float s = 0.f;
+  const uint32_t* pa = reinterpret_cast<const uint32_t*>(&a);
+  const uint32_t* pb = reinterpret_cast<const uint32_t*>(&b);
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    s = fmaf(__uint_as_float(pa[i] << 16), __uint_as_float(pb[i] << 16), s);
+    s = fmaf(__uint_as_float(pa[i] & 0xffff0000u), __uint_as_float(pb[i] & 0xffff0000u), s);
+  }
+  return s;
+}
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+  return v;
+}
+
+// Kernel 1: h[slot] = silu(G_e x) * (U_e x) for every (token, expert) slot.
+// grid.x = I/16 feature blocks, grid.y = slots (token * (topk + nsh) + k). One warp per 2 features.
+__global__ void __launch_bounds__(256)
+gemv_up_kernel(const uint16_t* __restrict__ x, const long long* __restrict__ ids, const uint16_t* __restrict__ w1r,
+               const uint16_t* __restrict__ w1s, uint16_t* __restrict__ h, int topk, int nsh, int H, int I) {
+  extern __shared__ uint4 xs[];
+  const int slot = blockIdx.y, fb = blockIdx.x, kk = topk + nsh;
+  const int t = slot / kk, k = slot % kk;
+  const size_t wsz = (size_t)2 * I * H;
+  const uint16_t* w1 = k < topk ? w1r + (size_t)ids[t * topk + k] * wsz : w1s + (size_t)(k - topk) * wsz;
+  const int nv = H / 8;
+  const uint4* xr = reinterpret_cast<const uint4*>(x + (size_t)t * H);
+  for (int i = threadIdx.x; i < nv; i += blockDim.x) xs[i] = xr[i];
+  __syncthreads();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int r0 = fb * 16 + warp * 2;
+  const uint4* g0 = reinterpret_cast<const uint4*>(w1 + (size_t)r0 * H);
+  const uint4* g1 = reinterpret_cast<const uint4*>(w1 + (size_t)(r0 + 1) * H);
+  const uint4* u0 = reinterpret_cast<const uint4*>(w1 + (size_t)(I + r0) * H);
+  const uint4* u1 = reinterpret_cast<const uint4*>(w1 + (size_t)(I + r0 + 1) * H);
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll 4
+  for (int c = lane; c < nv; c += 32) {
+    const uint4 xv = xs[c];
+    const uint4 v0 = g0[c], v1 = g1[c], v2 = u0[c], v3 = u1[c];
+    a0 += dot8(v0, xv);
+    a1 += dot8(v1, xv);
+    a2 += dot8(v2, xv);
+    a3 += dot8(v3, xv);
+  }
+  a0 = warp_sum(a0); a1 = warp_sum(a1); a2 = warp_sum(a2); a3 = warp_sum(a3);
+  if (lane == 0)
+    *reinterpret_cast<uint32_t*>(h + (size_t)slot * I + r0) = pack_bf16(silu_f(a0) * a2, silu_f(a1) * a3);
+}
+
+// Kernel 2: out[t][m] = sum_slots w_slot * <W2_e[m], h_slot>. 8 output rows per CTA (one per warp).
+__global__ void __launch_bounds__(256)
+gemv_down_kernel(const uint16_t* __restrict__ h, const long long* __restrict__ ids, const uint16_t* __restrict__ wts,
+                 const uint16_t* __restrict__ w2r, const uint16_t* __restrict__ w2s, uint16_t* __restrict__ out,
+                 int topk, int nsh, int H, int I) {
+  extern __shared__ uint4 hs[];
+  const int t = blockIdx.y, mb = blockIdx.x, kk = topk + nsh;
+  const int nv = I / 8;
+  const uint4* hg = reinterpret_cast<const uint4*>(h + (size_t)t * kk * I);
+  for (int i = threadIdx.x; i < kk * nv; i += blockDim.x) hs[i] = hg[i];
+  __syncthreads();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int m = mb * 8 + warp;
+  const size_t wsz = (size_t)H * I;
+  float acc = 0.f;
+  for (int s = 0; s < kk; s++) {
+    const uint16_t* w2;
+    float w;
+    if (s < topk) {
+      w2 = w2r + (size_t)ids[t * topk + s] * wsz;
+      w = bf2f(wts[t * topk + s]);
+    } else {
+      w2 = w2s + (size_t)(s - topk) * wsz;
+      w = 1.0f;
+    }
+    const uint4* row = reinterpret_cast<const uint4*>(w2 + (size_t)m * I);
+    const uint4* hr = hs + s * nv;
+    float p = 0.f;
+#pragma unroll 8
+    for (int c = lane; c < nv; c += 32) p += dot8(row[c], hr[c]);
+    acc = fmaf(w, p, acc);
+  }
+  acc = warp_sum(acc);
+  if (lane == 0) out[(size_t)t * H + m] = f2bf(acc);
+}
+
+// ------------------------------------------------------------------ reduce
+// out[t] = sum_s part[shared] + sum_k w[t,k] * part[inv[t,k]]
+__global__ void __launch_bounds__(256)
+reduce_kernel(const uint16_t* __restrict__ part, const uint16_t* __restrict__ wts, const int* __restrict__ inv,
+              uint16_t* __restrict__ out, int T, int topk, int nsh, int H) {
+  const int t = blockIdx.x;
+  const int shbase = T * topk;
+  __shared__ int sl[64];
+  __shared__ float w[64];
+  if (threadIdx.x < topk) {
+    sl[threadIdx.x] = inv[t * topk + threadIdx.x];
+    w[threadIdx.x] = bf2f(wts[t * topk + threadIdx.x]);
+  }
+  __syncthreads();
+  for (int v = threadIdx.x; v < H / 8; v += blockDim.x) {
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int s = 0; s < nsh; s++) {
+      const uint4 a = *reinterpret_cast<const uint4*>(part + (size_t)(shbase + s * T + t) * H + v * 8);
+      const uint16_t* p = reinterpret_cast<const uint16_t*>(&a);
+#pragma unroll
+      for (int i = 0; i < 8; i++) acc[i] += bf2f(p[i]);
+    }
+    for (int k = 0; k < topk; k++) {
+      const uint4 a = *reinterpret_cast<const uint4*>(part + (size_t)sl[k] * H + v * 8);
+      const uint16_t* p = reinterpret_cast<const uint16_t*>(&a);
+      const float wk = w[k];
+#pragma unroll
+      for (int i = 0; i < 8; i++) acc[i] = fmaf(wk, bf2f(p[i]), acc[i]);
+    }
+    uint4 o;
+    uint16_t* po = reinterpret_cast<uint16_t*>(&o);
+#pragma unroll
+    for (int i = 0; i < 8; i++) po[i] = f2bf(acc[i]);
+    *reinterpret_cast<uint4*>(out + (size_t)t * H + v * 8) = o;
+  }
+}
+
+// ------------------------------------------------------------------ host
+static CUtensorMap make_map(const void* ptr, int ndim, const uint64_t* dims, const uint64_t* bstr,
+                            const uint32_t* box) {
+  CUtensorMap m;
+  uint64_t strides[4];
+  for (int i = 1; i < ndim; i++) strides[i - 1] = bstr[i];
+  uint32_t es[4] = {1, 1, 1, 1};
+  CUresult r = cuTensorMapEncodeTiled(&m, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ndim, const_cast<void*>(ptr), dims,
+                                      strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                      KC == 64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                                      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", (int)r);
+  return m;
+}
+}  // namespace glm
+
+#define CUDA_OK(x) do { cudaError_t e_ = (x); TORCH_CHECK(e_ == cudaSuccess, "CUDA: ", cudaGetErrorString(e_)); } while (0)
+
+torch::Tensor moe_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor wts, torch::Tensor w1r,
+                          torch::Tensor w2r, torch::Tensor w1s, torch::Tensor w2s) {
+  using namespace glm;
+  const int T = x.size(0), H = x.size(1);
+  const int E = w1r.size(0), I = w2r.size(2), nsh = w1s.size(0), topk = ids.size(1);
+  TORCH_CHECK(x.scalar_type() == at::kBFloat16 && wts.scalar_type() == at::kBFloat16 &&
+                  ids.scalar_type() == at::kLong,
+              "x and expert_weights must be bf16, expert_ids int64");
+  TORCH_CHECK(x.is_contiguous() && ids.is_contiguous() && wts.is_contiguous(), "non-contiguous input");
+  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  auto opt = x.options();
+  const int64_t nslots = (int64_t)T * (topk + nsh);
+  if (T <= SMALL_T) {
+    TORCH_CHECK(H % 64 == 0 && I % 64 == 0, "H and I must be multiples of 64");
+    auto hs = torch::empty({nslots, I}, opt);
+    auto out = torch::empty({T, H}, opt);
+    dim3 gu(I / 16, static_cast<unsigned>(nslots));
+    gemv_up_kernel<<<gu, 256, H * 2, stream>>>(
+        reinterpret_cast<const uint16_t*>(x.data_ptr()), reinterpret_cast<const long long*>(ids.data_ptr<int64_t>()),
+        reinterpret_cast<const uint16_t*>(w1r.data_ptr()), reinterpret_cast<const uint16_t*>(w1s.data_ptr()),
+        reinterpret_cast<uint16_t*>(hs.data_ptr()), topk, nsh, H, I);
+    static int smdown = 0;
+    const int dsm = (topk + nsh) * I * 2;
+    if (dsm > smdown) {
+      CUDA_OK(cudaFuncSetAttribute(gemv_down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dsm));
+      smdown = dsm;
+    }
+    dim3 gd(H / 8, T);
+    gemv_down_kernel<<<gd, 256, dsm, stream>>>(
+        reinterpret_cast<const uint16_t*>(hs.data_ptr()), reinterpret_cast<const long long*>(ids.data_ptr<int64_t>()),
+        reinterpret_cast<const uint16_t*>(wts.data_ptr()), reinterpret_cast<const uint16_t*>(w2r.data_ptr()),
+        reinterpret_cast<const uint16_t*>(w2s.data_ptr()), reinterpret_cast<uint16_t*>(out.data_ptr()), topk, nsh, H, I);
+    CUDA_OK(cudaGetLastError());
+    return out;
+  }
+
+  TORCH_CHECK(H % FB == 0 && I % (FB / 2) == 0 && H % KC == 0 && I % KC == 0, "unsupported H or I");
+  auto h = torch::empty({nslots, I}, opt);
+  auto part = torch::empty({nslots, H}, opt);
+  auto out = torch::empty({T, H}, opt);
+  const int ntot = E + nsh;
+  auto iopt = opt.dtype(torch::kInt32);
+  const int64_t ne = (int64_t)T * topk;
+  // count[ntot] offset[ntot+1] fill[ntot] perm[ne] inv[ne] meta[4] done1[ntot] + descriptors
+  auto ib = torch::empty({ntot + (ntot + 1) + ntot + ne + ne + 4 + ntot}, iopt);
+  const int64_t maxchunks = ne / TM + nsh * ((T + TM - 1) / TM) + E + 1;
+  auto db = torch::empty({maxchunks * (I / (FB / 2) + H / FB) * 8}, iopt);
+  Desc* desc = reinterpret_cast<Desc*>(db.data_ptr<int>());
+  int* count = ib.data_ptr<int>();
+  int* offset = count + ntot;
+  int* fill = offset + ntot + 1;
+  int* perm = fill + ntot;
+  int* inv = perm + ne;
+  int* meta = inv + ne;
+  int* done1 = meta + 4;
+
+  const int nfb1 = I / (FB / 2), nfb2 = H / FB;
+  TORCH_CHECK(2 * ntot <= MAXENT && ntot <= 512, "too many experts");
+  group_kernel<<<1, 1024, 0, stream>>>(reinterpret_cast<const long long*>(ids.data_ptr<int64_t>()), (int)ne, E, nsh, T,
+                                       count, offset, fill, perm, inv, desc, meta, done1, 6, nfb1, nfb2);
+
+  CUtensorMap m1r, m1s, m2r, m2s, mh;
+  {
+    uint32_t box[3] = {KC, FB / 2, 1};
+    uint64_t d[3] = {(uint64_t)H, (uint64_t)2 * I, (uint64_t)E};
+    uint64_t s[3] = {2, (uint64_t)H * 2, (uint64_t)2 * I * H * 2};
+    m1r = make_map(w1r.data_ptr(), 3, d, s, box);
+    d[2] = nsh;
+    m1s = make_map(w1s.data_ptr(), 3, d, s, box);
+    uint64_t d2[3] = {(uint64_t)I, (uint64_t)H, (uint64_t)E};
+    uint64_t s2[3] = {2, (uint64_t)I * 2, (uint64_t)H * I * 2};
+    m2r = make_map(w2r.data_ptr(), 3, d2, s2, box);
+    d2[2] = nsh;
+    m2s = make_map(w2s.data_ptr(), 3, d2, s2, box);
+    uint32_t hbox[2] = {KC, TM};
+    uint64_t hd[2] = {(uint64_t)I, (uint64_t)nslots};
+    uint64_t hs[2] = {2, (uint64_t)I * 2};
+    mh = make_map(h.data_ptr(), 2, hd, hs, hbox);
+  }
+
+  static int sms = 0;
+  if (sms == 0) {
+    int dev;
+    CUDA_OK(cudaGetDevice(&dev));
+    CUDA_OK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    CUDA_OK(cudaFuncSetAttribute(gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES));
+  }
+  GemmArgs ga;
+  ga.x = reinterpret_cast<const uint16_t*>(x.data_ptr());
+  ga.h = reinterpret_cast<uint16_t*>(h.data_ptr());
+  ga.part = reinterpret_cast<uint16_t*>(part.data_ptr());
+  ga.perm = perm;
+  ga.descs = desc;
+  ga.meta = meta;
+  ga.done1 = done1;
+  ga.E = E; ga.topk = topk; ga.H = H; ga.I = I;
+  ga.wbase[0] = reinterpret_cast<const uint16_t*>(w1r.data_ptr());
+  ga.wbase[1] = reinterpret_cast<const uint16_t*>(w1s.data_ptr());
+  ga.wbase[2] = reinterpret_cast<const uint16_t*>(w2r.data_ptr());
+  ga.wbase[3] = reinterpret_cast<const uint16_t*>(w2s.data_ptr());
+  gemm_kernel<<<sms, NTHREADS, SMEM_BYTES, stream>>>(m1r, m1s, m2r, m2s, mh, ga);
+  reduce_kernel<<<T, 256, 0, stream>>>(reinterpret_cast<const uint16_t*>(part.data_ptr()),
+                                       reinterpret_cast<const uint16_t*>(wts.data_ptr()), inv,
+                                       reinterpret_cast<uint16_t*>(out.data_ptr()), T, topk, nsh, H);
+  CUDA_OK(cudaGetLastError());
+  return out;
+}
+"""
+
+_FLAGS = [
+    "-O3",
+    "-std=c++17",
+    "-gencode=arch=compute_120a,code=sm_120a",
+    "--expt-relaxed-constexpr",
+]
+
+_mod = load_inline(
+    name="glm52_fused_moe_" + hashlib.sha1((_CUDA + repr(_FLAGS)).encode()).hexdigest()[:12],
+    cpp_sources=[_DECL],
+    cuda_sources=[_CUDA],
+    functions=["moe_forward"],
+    extra_cuda_cflags=_FLAGS,
+    extra_cflags=["-O3"],
+    extra_ldflags=["-lcuda"],
+    with_cuda=True,
+)
+
+
+class Model(nn.Module):
+    def __init__(
+        self,
+        T: int,
+        E: int = 256,
+        top_k: int = 8,
+        n_shared: int = 1,
+        H: int = 4096,
+        I: int = 2048,
+    ):
+        super().__init__()
+        self.T, self.E, self.top_k = T, E, top_k
+        self.n_shared, self.H, self.I = n_shared, H, I
+
+        def weight(*shape):
+            # Contents arrive through load_state_dict.
+            return nn.Parameter(torch.zeros(*shape, dtype=torch.bfloat16), requires_grad=False)
+
+        self.w1_routed = weight(E, 2 * I, H)
+        self.w2_routed = weight(E, H, I)
+        self.w1_shared = weight(n_shared, 2 * I, H)
+        self.w2_shared = weight(n_shared, H, I)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        expert_ids: torch.Tensor,
+        expert_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """x (T,H) bf16, expert_ids (T,top_k) int64, expert_weights (T,top_k) bf16 -> (T,H) bf16."""
+        if x.shape[0] == 0:
+            return x.new_empty(x.shape)
+        return _mod.moe_forward(
+            x.contiguous(),
+            expert_ids.contiguous(),
+            expert_weights.contiguous(),
+            self.w1_routed.data,
+            self.w2_routed.data,
+            self.w1_shared.data,
+            self.w2_shared.data,
+        )

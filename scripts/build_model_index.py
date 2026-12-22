@@ -99,6 +99,7 @@ MODEL_NAMES = {
     "grok-4.7": "Grok 4.7",
     "claude-opus-5-5": "Opus 5.5",
     "claude-sonnet-5-5": "Sonnet 5.5",
+    "claude-sonnet-5-6": "Sonnet 5.6",
     "claude-haiku-5-5": "Haiku 5.5",
     "grok-build": "Grok Build",
     "minimax-m3": "MiniMax-M3",

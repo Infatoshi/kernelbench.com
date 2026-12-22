@@ -11,6 +11,7 @@ const LIVE_MODEL_SLUGS = new Set([
   "claude-fable-5-2",
   "claude-opus-5-5",
   "claude-sonnet-5-5",
+  "claude-sonnet-5-6",
   "deepseek-v4.1-flash-1214",
   "gemini-4-carbon-high",
   "gemini-4-neon-xhigh",
