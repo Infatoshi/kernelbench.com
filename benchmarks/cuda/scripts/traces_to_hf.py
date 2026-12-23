@@ -109,6 +109,12 @@ def convert(run_dir: Path, out_dir: Path) -> Path | None:
     except Exception as e:  # noqa: BLE001
         print(f"  SKIP {rid}: parse error {type(e).__name__}: {str(e)[:80]}", file=sys.stderr)
         return None
+    # A run resumed after a rate limit keeps its earlier legs in
+    # transcript.partN.jsonl. Without a native session store, put them first.
+    if tpath.name == "transcript.jsonl":
+        legs = sorted(run_dir.glob("transcript.part*.jsonl"),
+                      key=lambda p: int(re.search(r"part(\d+)", p.name).group(1)))
+        session.events = [e for p in legs for e in parse(p).events] + list(session.events)
 
     # base epoch from run_id timestamp prefix (YYYYMMDD_HHMMSS) if present
     base = 0
