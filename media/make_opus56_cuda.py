@@ -47,7 +47,7 @@ PEERS = {
 SHOW = {
     "01_glm52_fused_moe": ["gpt-6.3-astra", "gemini-4-neon-xhigh", "claude-opus-5-5"],
     "02_deepseek_nsa": ["deepseek-v4.1-flash-1214", "gemini-4-neon-xhigh", "claude-opus-5-5"],
-    "03_megaqwen_decode": ["deepseek-v4.1-flash-1214", "gemini-4-neon-xhigh", "claude-opus-5-5"],
+    "03_megaqwen_decode": ["gpt-6.3-astra", "gemini-4-neon-xhigh", "claude-opus-5-5"],
 }
 
 
