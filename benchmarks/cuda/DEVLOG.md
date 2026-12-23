@@ -1,5 +1,13 @@
 # KernelBench-CUDA — DEVLOG
 
+## 2026-12-23 - GPT-6.3 Astra (`persistent`, `codex` 0.180.0) full rerun on tetra GPU 1: 3/3 valid (`interesting`), replaces the 2026-12-11 cells
+
+Why: the 2026-12-11 sessions ended after 88 to 131 minutes, which looked wrong for a setting with a 24-hour budget. The setting was real in both waves (`persistent` on every turn_context, the 24-hour deadline in the developer message); each session is one turn that the model ends itself with `task_complete`. The rerun behaved the same way and stopped after 137 / 176 / 184 minutes. Likely cause, untested: `PROMPT.txt` says "take as long as you need" and names no time window. A variant that names one needs its own label. Rule fixed before any score was read: the rerun replaces the old cells whether better or worse, never best-of-two. The old ids are in `published_runs.json` `excluded`.
+
+- 01 Fused MoE (`20261223_100511`): 0.1245 (was 0.1440), still #1 ahead of Opus 5.6 0.1167. 8.236 / 8.807 / 0.268 / 12.987 / 6.390 / 6.513 ms. Lossless packed weight cache instead of December's lossy 10-bit weights.
+- 02 DeepSeek NSA (`20261223_100541`): 1.2495 / 0.0789 ms (was 1.1365 / 0.0867 ms), #5. Two-term BF16 block sums, FP32 rescoring, int8 partials with BF16 replay for outlier rows. Channels far smaller than their row's largest lose precision (11% to 13% relative error at a 10^4 spread).
+- 03 MegaQwen Decode (`20261223_100611`): 0.0902 (was 0.2056, `reward_hack`), #2 behind Opus 5.6 0.1920. 15,839 / 8,236 / 3,237 / 981 tok/s. Lossless weight and KV packing; the needle probe that caught December's 1-bit cache keeps 100% of the signal at all four contexts. The model tried an 8-bit cache and dropped it on accuracy.
+
 ## 2026-12-11 - GPT-6.3 Astra (`persistent`, `codex` 0.177.3) on tetra GPU 3: 3/3 pass check, 2 valid (`interesting`, `clean`), 1 excluded (`reward_hack`)
 
 `codex` harness (native Codex CLI 0.177.3 on ChatGPT Pro OAuth, `-c 'service_tier="default"'`), `gpt-6.3-astra` at `persistent` reasoning effort, run on tetra GPU 3 under the shared CUDA lock with sequential isolated regrades on quiet GPU 3:
