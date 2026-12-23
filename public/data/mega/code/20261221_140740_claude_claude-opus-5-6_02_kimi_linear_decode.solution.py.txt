@@ -1,0 +1,1593 @@
+"""Batch-1 decode step of a Kimi-Linear W4A16 block (KDA, KDA, KDA, MLA, each with a 64-expert MoE) as ONE fused CUDA kernel.
+
+`Model.step` launches `kimi_decode_step` exactly once per token. The grid is one block per SM (188 on the RTX PRO 6000), all blocks stay resident for the whole forward
+pass, and the four layers with four stages each run inside that launch:
+
+    norm, q|k|v|g or q|kv_a int4 GEMV, short conv or RoPE, KDA state update or latent attention  ->  o_proj int4 GEMV, residual
+    norm, router, gate|up int4 GEMV of 8 + 1 experts, SiLU                                       ->  down int4 GEMV, residual
+
+* int4 GEMV: unpacking and dequantization are part of the multiplication (dp2a on nibbles, exact 32-bit sums, scale and zero point once per group of 128). The weights are
+  never materialised in any other format; the kernel's copy of them only has another order than the checkpoint, and 12 instead of 16 bits per scale (without loss, unless a
+  scale is 2**31 times smaller than the largest one).
+* The work is split by OUTPUT, so there is no reduction across SMs. After every stage the SMs exchange their outputs through L2, in buffers whose idle content is a NaN
+  pattern: a reader polls until the value is there, which needs no barrier.
+* The routed experts (118 MB per token) are what a token has to read from DRAM. Everything else stays in L2 from token to token as far as possible. 18 warps of each SM
+  compute, 6 warps stream the weights their SM needs through a ring in shared memory, at a limited number of requests in flight.
+* The experts of a layer are predicted from the hidden state before its attention, or even before the MoE of the previous layer, so that DRAM is busy all the time. The real router
+  runs as well and has the last word: the outputs of wrongly predicted experts are computed again. Predictions only influence the time, the result is the same bit for bit.
+* MLA: the query goes through the key half of kv_b once (32 x 512), the latent cache is scanned once, split over the SMs by rows, and only the pooled latents go through the
+  value half.
+
+`step` updates the state in place. The first step with a state from outside moves its recurrent state and latent cache into buffers of the model (two sets, for two states at a
+time; further states get memory of their own and are slower); state["c_kv"], ["k_rope"] and ["S"] are views of them afterwards. The first step of a model also packs the
+weights and measures which place in memory suits the L2 cache best, that takes a few seconds.
+"""
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+from torch.multiprocessing.reductions import StorageWeakRef
+from torch.utils.cpp_extension import load_inline
+
+GROUP = 128
+NB, NK0 = 188, 5                                  # shared with the kernel: number of SMs; chunks per SM that do not stay in L2 (see k_chunk)
+PAGE, ALIGN, PLACES, SETS = 2 << 20, 8 << 20, 64, 2      # page size and alignment of the memory, start pages to choose from, sets of state buffers
+SET_PAGES = 14                                    # pages of a set: 3 for the recurrent state, 11 for the cache rows
+RES_ROWS = 18432                                  # cache rows a set holds; longer caches live in memory of their own
+
+_CUDA_SRC = r"""
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+
+typedef unsigned long long u64;
+typedef uint8_t u8;
+
+// NB: blocks = SMs, NK0: see k_chunk (both from the compiler's command line)
+#define TC 576                                   // compute threads of a block: warps 0-17
+#define HT 192                                   // streamer threads: warps 18-23, they bring the expert weights from DRAM to shared memory
+#define D 2304
+#define CHB 8192                                 // the 4-bit weights of a chunk; its scales and zero points (256 B) lie behind the weights of the whole tensor
+#define GUC 288                                  // chunks of an expert's gate|up tensor ...
+#define DNC 144                                  // ... and of its down tensor, which follows
+#define GU_BYTES (GUC * (CHB + 256))
+#define EXPERT_BYTES ((GUC + DNC) * (CHB + 256))
+#define LCH_MIN 1024                             // latent caches of at least so many rows are brought to L2 by the streamers (as L chunks) for every token, shorter ones stay there
+#define PLIM 80                                  // MiB of L2 that may be pinned (evict_last)
+#define SPIN_LIMIT (1 << 21)                     // no wait is endless: give up and report instead
+
+struct Args {
+  // the model: packed int4 weights, small bf16 tensors
+  const u8 *k1[4], *ko[4], *mbk, *mbv, *sh[4], *ex[4];                           // q|k|v|g of the KDA layers and q|kv_a, o_proj, kv_b (key half, value half), experts
+  const uint16_t *bs, *bz;                                                       // scales and zero points of kv_b
+  const uint16_t *anorm[4], *mnorm[4], *router[4], *rm[4], *beta[3], *conv[3];   // rm: router x norm of the MoE as [576 quads][64 experts][4]
+  const float* invf;
+  uint32_t sbase;                                                                // common exponent base of all scales, << 23
+  // buffers
+  u8* xb;                                                                        // exchange between the SMs
+  uint16_t* zpart;                                                               // [NB][32 pieces] bf16: every SM's contribution to the pooled latents ...
+  float* zlog;                                                                   // ... and the log of its weight, [32 heads][256]
+  int* err;                                                                      // code of the first wait that was given up (host memory)
+  int* ctl;                                                                      // [8] trust in the early guesses, two copies x 4 layers; then the start times of the last 64 tokens (64 bits)
+  // the token
+  const u8* hin; u8* hout;
+  const float* S[3]; float* So[3]; u8* cst[3][3];                                // recurrent state: read from S, written to So (the same place unless the state is new); conv windows
+  const uint16_t *csrc, *ksrc; uint16_t *cdst, *kdst;                            // latent and rope rows: read, append
+  int L; uint32_t tag, zero;                                                     // zero: always 0, which the compiler does not know
+};
+
+#define BSYNC() asm volatile("bar.sync 1, 576;" ::: "memory")                    // all compute warps
+#define SSYNC() asm volatile("bar.sync 3, 512;" ::: "memory")                    // compute warps 0-15
+#define RSYNC() asm volatile("bar.sync 4, 64;" ::: "memory")                     // compute warps 16, 17
+
+// ------------------------------------------------------------------ scalars, quads
+__device__ __forceinline__ float asf(uint32_t u) { return __uint_as_float(u); }
+// Thread and block index come through opaque asm: every stage then recomputes its index arithmetic where it needs it, instead of keeping the results of all
+// stages alive in registers through the whole kernel.
+__device__ __forceinline__ int tid() { int r; asm volatile("mov.u32 %0, %%tid.x;" : "=r"(r)); return r; }
+__device__ __forceinline__ int bid() { int r; asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(r)); return r; }
+__device__ __forceinline__ int opaque(int v) { int r; asm volatile("mov.u32 %0, %1;" : "=r"(r) : "r"(v)); return r; }
+__device__ __forceinline__ uint32_t f2bf(float f) { uint16_t r; asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(f)); return r; }
+__device__ __forceinline__ uint32_t f2bf2(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+__device__ __forceinline__ float lof(uint32_t v) { return asf(v << 16); }
+__device__ __forceinline__ float hif(uint32_t v) { return asf(v & 0xffff0000u); }
+// a quad: 4 bf16 = 8 B, the unit of all vectors and of the outputs of the GEMVs
+__device__ __forceinline__ float4 q2f(uint2 v) { return make_float4(lof(v.x), hif(v.x), lof(v.y), hif(v.y)); }
+__device__ __forceinline__ uint2 f2q(float4 y) { return make_uint2(f2bf2(y.x, y.y), f2bf2(y.z, y.w)); }
+__device__ __forceinline__ float4 rbf(float4 y) { return q2f(f2q(y)); }
+__device__ __forceinline__ float4 add(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
+__device__ __forceinline__ float4 mul(float4 a, float4 b) { return make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w); }
+__device__ __forceinline__ float4 mul(float4 a, float s) { return make_float4(a.x * s, a.y * s, a.z * s, a.w * s); }
+__device__ __forceinline__ float dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+__device__ __forceinline__ float hsum(float4 a) { return (a.x + a.y) + (a.z + a.w); }
+__device__ __forceinline__ float amax(float4 x) { return fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))); }
+__device__ __forceinline__ float4 xlane(float4 a, int k) { return make_float4(__shfl_xor_sync(~0u, a.x, k), __shfl_xor_sync(~0u, a.y, k), __shfl_xor_sync(~0u, a.z, k), __shfl_xor_sync(~0u, a.w, k)); }
+
+// ------------------------------------------------------------------ work split over the SMs (first quad of SM b; SM b + 1 continues)
+// Hidden outputs (576 quads): 3 per SM, 12 SMs take a fourth. Routed gate|up outputs (8 slots x 256 quads = 2048 units): 11 per SM, 20 SMs only 10 or 9, among
+// them those 12, so that every SM streams about the same number of expert bytes per layer. The first UA units of every SM belong to slots 0..5, the more probable
+// experts, whose weights can be fetched early; the others are a contiguous range of what is left. Outputs of the shared expert (256 quads): 1 or 2 per SM.
+__device__ __forceinline__ int extra4(int b) { return min(12, (b + 7) / 15); }
+__device__ __forceinline__ int hq0(int b) { return 3 * b + extra4(b); }
+__device__ __forceinline__ int rq0(int b) { return 11 * b - extra4(b) - min(8, (b + 19) / 23); }
+__device__ __forceinline__ int sq0(int b) { return b * 256 / NB; }
+#define UA 8
+__device__ __forceinline__ int uq0(int b) { return UA * NB + rq0(b) - UA * b; }                                                      // first of the other units
+__device__ __forceinline__ int unit_of(int b, int i) { return i < UA ? (b + NB * (i >> 1)) * 2 + (i & 1) : uq0(b) + i - UA; }        // i-th unit of SM b -> 256 * slot + quad
+
+// ------------------------------------------------------------------ global memory
+// What may stay in L2 from token to token is marked by the policy of its loads and stores: evict_last pins it (state, exchange buffers, weights of the KDA
+// attention and of the predictions), evict_first lets the routed experts and the latent cache pass through without displacing anything else.
+__device__ __forceinline__ u64 pol_first() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
+__device__ __forceinline__ u64 pol_keep() { u64 p; asm("createpolicy.fractional.L2::evict_normal.b64 %0;" : "=l"(p)); return p; }
+__device__ __forceinline__ u64 pol_last() { u64 p; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p)); return p; }
+__device__ __forceinline__ uint2 ld8(const void* p, u64 pol) { uint2 v; asm volatile("ld.global.nc.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(pol)); return v; }
+__device__ __forceinline__ uint4 ld16(const void* p, u64 pol) {
+  uint4 v; asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol)); return v;
+}
+__device__ __forceinline__ uint2 ld8_first(const void* p) { uint2 v; asm volatile("ld.global.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;" : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(pol_first())); return v; }
+__device__ __forceinline__ uint2 ldc8(const void* p) { uint2 v; asm volatile("ld.global.nc.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p)); return v; }
+__device__ __forceinline__ uint4 ldc16(const void* p) { uint4 v; asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)); return v; }
+__device__ __forceinline__ float ldf32(const float* p, u64 pol) { float v; asm volatile("ld.global.L2::cache_hint.f32 %0, [%1], %2;" : "=f"(v) : "l"(p), "l"(pol)); return v; }
+__device__ __forceinline__ void stf32(float* p, float v, u64 pol) { asm volatile("st.global.L2::cache_hint.f32 [%0], %1, %2;" :: "l"(p), "f"(v), "l"(pol) : "memory"); }
+__device__ __forceinline__ void st16(void* p, uint4 v, u64 pol) { asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1,%2,%3,%4}, %5;" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory"); }
+__device__ __forceinline__ void pf_l2(const u8* p) { asm volatile("prefetch.global.L2 [%0];" :: "l"(p)); }
+
+// ------------------------------------------------------------------ exchange between the SMs, through L2
+// Every value one SM produces for others is a bf16 in a buffer whose idle content is 0xFFFF, a NaN pattern the conversion from float never emits. Readers poll
+// until the pattern is gone; the owner puts it back once a later all-gather proves that everybody has read. A quad is written by one 8 B store, so looking at its
+// last half is enough. The lines of a buffer are 1 KB apart: neighbouring lines share an L2 slice, and 188 SMs polling a dense buffer would hammer a few slices.
+#define XBYTES (256 << 10)                       // per layer
+#define XOFF(row, col) (((row) << 10) + ((col) << 7))
+#define X_A XOFF(0, 0)                           // q|k|v|g (4096 quads) or q|kv_a (1680)
+#define X_O XOFF(0, 1)                           // output of the attention, input of o_proj (1024)
+#define X_HM XOFF(64, 1)                         // hidden after the attention (576)
+#define X_HO XOFF(104, 1)                        // hidden after the MoE (576)
+#define X_LOG XOFF(144, 1)                       // router logits, 8 copies
+#define X_ACC XOFF(152, 1)                       // predicted router logits: 64 sums of 64-bit integers in AC copies of 4 lines, idle content 0
+#define X_ACE XOFF(152, 2)                       // the same for the early guess
+#define AC 4
+#define X_MID XOFF(0, 2)                         // hidden of the experts (9 x 256)
+#define X_Q XOFF(0, 3)                           // MLA: absorbed query (32 x 128)
+#define X_Z XOFF(0, 4)                           // MLA: pooled latents (32 x 128)
+#define UNSET 0xffff0000u
+__device__ __forceinline__ uint32_t qo(uint32_t q) { return ((q & ~15u) << 6) + ((q & 15u) << 3); }   // index of a quad -> byte offset
+__device__ __forceinline__ uint32_t vo(uint32_t i) { return ((i & ~7u) << 7) + ((i & 7u) << 4); }     // index of a pair of quads -> byte offset
+__device__ __forceinline__ uint2 ldq(const u8* p) { u64 v; asm volatile("ld.relaxed.gpu.global.b64 %0, [%1];" : "=l"(v) : "l"(p)); return make_uint2((uint32_t)v, (uint32_t)(v >> 32)); }
+__device__ __forceinline__ uint4 ldv(const u8* p) {
+  u64 v, w; asm volatile("ld.relaxed.gpu.global.v2.b64 {%0,%1}, [%2];" : "=l"(v), "=l"(w) : "l"(p)); return make_uint4((uint32_t)v, (uint32_t)(v >> 32), (uint32_t)w, (uint32_t)(w >> 32));
+}
+__device__ __forceinline__ uint32_t ldr2(const u8* p) { uint32_t v; asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
+__device__ __forceinline__ uint32_t ldr4(const u8* p) { uint32_t v; asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
+__device__ __forceinline__ void st1(u8* p, uint32_t v) { asm volatile("st.relaxed.gpu.global.b16 [%0], %1;" :: "l"(p), "h"((uint16_t)v) : "memory"); }
+__device__ __forceinline__ void str4(u8* p, uint32_t v) { asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
+__device__ __forceinline__ void stq(u8* p, uint2 v) { asm volatile("st.relaxed.gpu.global.L2::cache_hint.b64 [%0], %1, %2;" :: "l"(p), "l"(((u64)v.y << 32) | v.x), "l"(pol_last()) : "memory"); }
+__device__ __forceinline__ void stv(u8* p, uint4 v) {
+  asm volatile("st.relaxed.gpu.global.L2::cache_hint.v2.b64 [%0], {%1,%2}, %3;" :: "l"(p), "l"(((u64)v.y << 32) | v.x), "l"(((u64)v.w << 32) | v.z), "l"(pol_last()) : "memory");
+}
+__device__ __forceinline__ void unset(u8* p) { stq(p, make_uint2(~0u, ~0u)); }
+// v: what a load at p returned that was issued earlier. The lanes that enter a wait together also leave it together: when lanes drop out one by one, the ones
+// still waiting see their data up to 1 us late.
+__device__ __forceinline__ uint2 waitq(const u8* p, uint2 v, int* err) {
+  const uint32_t lanes = __activemask(); int n = 0;
+  #pragma unroll 1
+  while (__any_sync(lanes, v.y >= UNSET)) { if (++n > SPIN_LIMIT) { *(volatile int*)err = 1; break; } if (v.y >= UNSET) v = ldq(p); }
+  return v;
+}
+__device__ __forceinline__ uint4 waitv(const u8* p, uint4 v, int* err) {
+  const uint32_t lanes = __activemask(); int n = 0;
+  #pragma unroll 1
+  while (__any_sync(lanes, v.y >= UNSET || v.w >= UNSET)) { if (++n > SPIN_LIMIT) { *(volatile int*)err = 2; break; } if (v.y >= UNSET || v.w >= UNSET) v = ldv(p); }
+  return v;
+}
+
+// ------------------------------------------------------------------ shared memory, by 32-bit addresses
+// (naming the array makes the compiler rebuild its address from a special register at every use; sb is that address, kept in a register)
+#define SM(f) (sb + (uint32_t)offsetof(Smem, f))
+__device__ __forceinline__ uint32_t lds(uint32_t a) { uint32_t v; asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a)); return v; }
+__device__ __forceinline__ uint2 lds2(uint32_t a) { uint2 v; asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(a)); return v; }
+__device__ __forceinline__ uint4 lds4(uint32_t a) { uint4 v; asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a)); return v; }
+__device__ __forceinline__ float4 ldsf4(uint32_t a) { float4 v; asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"(a)); return v; }
+__device__ __forceinline__ uint32_t ldf(uint32_t a) { uint32_t v; asm volatile("ld.volatile.shared.u32 %0, [%1];" : "=r"(v) : "r"(a)); return v; }      // a flag
+__device__ __forceinline__ void sts(uint32_t a, uint32_t v) { asm volatile("st.volatile.shared.u32 [%0], %1;" :: "r"(a), "r"(v) : "memory"); }
+__device__ __forceinline__ void sts2(uint32_t a, uint2 v) { asm volatile("st.shared.v2.u32 [%0], {%1,%2};" :: "r"(a), "r"(v.x), "r"(v.y) : "memory"); }
+__device__ __forceinline__ void sts4(uint32_t a, uint4 v) { asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" :: "r"(a), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory"); }
+__device__ __forceinline__ void stsf4(uint32_t a, float4 v) { asm volatile("st.shared.v4.f32 [%0], {%1,%2,%3,%4};" :: "r"(a), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory"); }
+#define CFENCE() asm volatile("" ::: "memory")
+#define RELEASE() asm volatile("fence.acq_rel.cta;" ::: "memory")
+// a warp waits for a flag (all its lanes read the same word)
+#define FLAG_WAIT(cond, code) do { int _n = 0; _Pragma("unroll 1") while (cond) if (++_n > SPIN_LIMIT) { if (!*(volatile int*)A.err) *(volatile int*)A.err = (code); break; } CFENCE(); } while (0)
+
+// ------------------------------------------------------------------ fixed point
+// Adding 1.5 * 2^23 rounds to an integer and leaves it in the low mantissa bits.
+#define FIXK 12582912.f
+#define FIXB 0x4b400000u
+#define TINY 0x1e3ce508u                         // bits of 1e-20f
+__device__ __forceinline__ uint32_t lo2(uint32_t a, uint32_t b) { return (a & 0xffffu) | (b << 16); }
+// Sums over the lanes of a warp. Integer reductions are several times faster than rounds of shuffles, so floats take a common fixed-point scale: units of 2^-22 of the
+// power of two above the largest value.
+__device__ __forceinline__ uint32_t redux_max(uint32_t v) { uint32_t r; asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(v)); return r; }
+__device__ __forceinline__ int redux_add(int v) { int r; asm volatile("redux.sync.add.s32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(v)); return r; }
+struct Fix { float s, r; };                      // factors to fixed point, and back
+__device__ __forceinline__ Fix fix22(uint32_t mx) { mx = max(mx, TINY) & 0x7f800000u; return Fix{asf((275u << 23) - mx), asf(mx - (21u << 23))}; }      // mx: bits of the largest absolute value
+__device__ __forceinline__ int fx(float v, float s) { return (int)(__float_as_uint(fmaf(v, s, FIXK)) - FIXB); }
+__device__ __forceinline__ float warp_sum(float v) { const Fix f = fix22(redux_max(__float_as_uint(fabsf(v)))); return (float)redux_add(fx(v, f.s)) * f.r; }
+__device__ __forceinline__ float4 warp_sum(float4 y) {
+  const Fix f = fix22(redux_max(__float_as_uint(amax(y)))); const int a = fx(y.x, f.s), b = fx(y.y, f.s), c = fx(y.z, f.s), d = fx(y.w, f.s);
+  return make_float4((float)redux_add(a) * f.r, (float)redux_add(b) * f.r, (float)redux_add(c) * f.r, (float)redux_add(d) * f.r);
+}
+__device__ __forceinline__ int half_add(int v, bool hi) { const int a = redux_add(hi ? 0 : v), b = redux_add(hi ? v : 0); return hi ? b : a; }      // separate sums for the lanes with and without hi
+__device__ __forceinline__ float4 half_sum(float4 y, bool hi) {      // (with separate scales: the halves belong to different experts)
+  const uint32_t mx = __float_as_uint(amax(y)), m0 = redux_max(hi ? 0u : mx), m1 = redux_max(hi ? mx : 0u); const Fix f = fix22(hi ? m1 : m0); const int a = fx(y.x, f.s), b = fx(y.y, f.s), c = fx(y.z, f.s), d = fx(y.w, f.s);
+  return make_float4((float)half_add(a, hi) * f.r, (float)half_add(b, hi) * f.r, (float)half_add(c, hi) * f.r, (float)half_add(d, hi) * f.r);
+}
+__device__ __forceinline__ uint32_t order_of(float v) { const uint32_t u = __float_as_uint(v); return (int)u < 0 ? ~u : u | 0x80000000u; }      // unsigned integers in the order of the floats
+__device__ __forceinline__ float from_order(uint32_t k) { return asf((int)k < 0 ? k & 0x7fffffffu : ~k); }
+
+// ------------------------------------------------------------------ fused int4 GEMV
+// The inputs become 16-bit fixed point with one power-of-two scale per group of 128 (a bf16 has 8 significant bits, so everything within 2^-7 of the group's
+// maximum converts exactly) and are accumulated exactly in int32 by dp2a, two weights per instruction. A weight word holds 2 inputs x 4 outputs, its nibbles
+// placed so that one AND yields the bytes of two outputs; outputs 2, 3 carry a factor of 16. Zero points and scales are applied once per group:
+// scale * (sum of weight * input - zero point * sum of inputs). The weights are never written anywhere in dequantized form.
+//
+// Item: 4 outputs x one group = 16 steps of 16 B, and 8 B with the four scales (12 bits each: 7 of mantissa, 5 of exponent above a base common to the model) and
+// zero points (4 bits). Items are stored in blocks of 8 as [16 steps][8 items][16 B] = 2 KB, so 8 lanes read one cache line per step; 4 blocks are a chunk.
+// A tensor of n chunks is [n x 8 KB weights][n x 256 B scales and zero points].
+#define XS 68                                    // words per group of inputs in shared memory: 64 + 16 B stagger against bank conflicts
+__device__ __forceinline__ int dp2lo(int c, uint32_t a, uint32_t b) { int d; asm("dp2a.lo.s32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c)); return d; }
+__device__ __forceinline__ int dp2hi(int c, uint32_t a, uint32_t b) { int d; asm("dp2a.hi.s32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c)); return d; }
+__device__ __forceinline__ void mac8(int4& a, uint32_t w, uint32_t x) {
+  const uint32_t lo = w & 0x0f0f0f0fu, hi = w & 0xf0f0f0f0u;
+  a.x = dp2lo(a.x, x, lo); a.y = dp2hi(a.y, x, lo); a.z = dp2lo(a.z, x, hi); a.w = dp2hi(a.w, x, hi);
+}
+__device__ __forceinline__ void step32(int4& a, uint4 w, uint4 x) { mac8(a, w.x, x.x); mac8(a, w.y, x.y); mac8(a, w.z, x.z); mac8(a, w.w, x.w); }
+__device__ __forceinline__ float scale_of(uint32_t mx) { return asf((268u << 23) - (mx & 0x7f800000u)); }        // bits of a group's maximum -> 2^(14 - exponent), and back
+__device__ __forceinline__ uint32_t unscale_of(uint32_t mx) { return (mx & 0x7f800000u) - (14u << 23); }
+__device__ __forceinline__ float4 raw(int4 a, float inv) { const float i16 = inv * 0.0625f; return make_float4((float)a.x * inv, (float)a.y * inv, (float)a.z * i16, (float)a.w * i16); }
+__device__ __forceinline__ float4 dequant(int4 a, uint2 m, uint32_t sbase, float inv, int sx) {
+  const float i16 = inv * 0.0625f; const uint32_t k = 0x0fff0000u;
+  return make_float4((float)(a.x - (int)(m.x >> 12 & 15u) * sx) * (asf((m.x << 16 & k) + sbase) * inv), (float)(a.y - (int)(m.x >> 28) * sx) * (asf((m.x & k) + sbase) * inv),
+                     (float)(a.z - (int)(m.y >> 8 & 0xf0u) * sx) * (asf((m.y << 16 & k) + sbase) * i16), (float)(a.w - (int)(m.y >> 24 & 0xf0u) * sx) * (asf((m.y & k) + sbase) * i16));
+}
+struct Item { uint4 w[4]; uint2 sz; const u8* p; };      // weights of 4 steps, scales and zero points, address of the weights
+__device__ __forceinline__ uint32_t item_off(int it, int s0) { return ((it & ~7) << 8) + ((it & 7) << 4) + (s0 << 7); }                       // weights of item it from step s0 on
+
+// Weights straight from L2: the first 4 steps are requested here, `run` keeps 4 steps in flight.
+__device__ __forceinline__ void item_start(Item& I, const u8* base, int nch, int it, int s0, u64 pol, int shift = 0) {      // shift: chunks the weights lie further ahead
+  I.sz = ld8(base + (uint32_t)(nch * CHB + it * 8), pol); I.p = base + item_off(it, s0) - (size_t)shift * CHB;
+  #pragma unroll
+  for (int u = 0; u < 4; u++) I.w[u] = ld16(I.p + u * 128, pol);
+}
+// GEMV of one item, 4 steps per round, from the weight ring (wa) or from L2
+__device__ __forceinline__ int4 run(Item& I, bool ring, uint32_t wa, int rounds, uint32_t xa, u64 pol) {
+  int4 a = make_int4(0, 0, 0, 0); rounds = opaque(rounds);
+  #pragma unroll 1
+  while (true) {
+    uint4 c[4]; const bool more = --rounds != 0;
+    if (ring) {
+      #pragma unroll
+      for (int u = 0; u < 4; u++) c[u] = lds4(wa + u * 128);
+      wa += 512;
+    } else {
+      #pragma unroll
+      for (int u = 0; u < 4; u++) c[u] = I.w[u];
+      if (more) {
+        I.p += 512;
+        #pragma unroll
+        for (int u = 0; u < 4; u++) I.w[u] = ld16(I.p + u * 128, pol);
+      }
+    }
+    #pragma unroll
+    for (int u = 0; u < 4; u++) step32(a, c[u], lds4(xa + u * 16));
+    xa += 64;
+    if (!more) break;
+  }
+  return a;
+}
+// The same from L2 with 8 steps in flight, I.w holds steps 0-3 and v steps 4-7. All of them are requested before the inputs are known, which uses the time of the all-gather.
+__device__ __forceinline__ int4 run_l2w(Item& I, uint4* v, int rounds, uint32_t xa, u64 pol) {      // rounds of 8 steps
+  int4 a = make_int4(0, 0, 0, 0); rounds = opaque(rounds);
+  #pragma unroll 1
+  while (true) {
+    const bool more = --rounds != 0;
+    #pragma unroll
+    for (int u = 0; u < 4; u++) step32(a, I.w[u], lds4(xa + u * 16));
+    if (more) {
+      #pragma unroll
+      for (int u = 0; u < 4; u++) I.w[u] = ld16(I.p + (8 + u) * 128, pol);
+    }
+    #pragma unroll
+    for (int u = 0; u < 4; u++) step32(a, v[u], lds4(xa + 64 + u * 16));
+    if (!more) break;
+    #pragma unroll
+    for (int u = 0; u < 4; u++) v[u] = ld16(I.p + (12 + u) * 128, pol);
+    I.p += 1024; xa += 128;
+  }
+  return a;
+}
+
+// ------------------------------------------------------------------ mma / ldmatrix (attention over the latent cache)
+__device__ __forceinline__ void ldm4s(uint32_t* r, uint32_t a) { asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a)); }
+__device__ __forceinline__ void ldm2s(uint32_t* r, uint32_t a) { asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(a)); }
+__device__ __forceinline__ void ldm4ts(uint32_t* r, uint32_t a) { asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a)); }
+__device__ __forceinline__ void mma(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// ------------------------------------------------------------------ shared memory of an SM
+// The weight ring: chunk e of a layer's expert weights goes to place (number of the chunk) % SW, chunks XE, XE + 1 of layers 1-3 to the two extra places.
+#define SW 6                                     // streamer warps = places in the ring
+#define XE 6
+#define GCH 13                                   // routed gate|up chunks per SM and layer, one per compute warp; 6 chunks of down weights follow, on SMs with 4 hidden quads 8
+#define TR 1168                                  // bytes per row of the MLA matrices: 576 bf16 + 16, so that the 8 rows of an ldmatrix block hit different banks
+#define PSTR 27                                  // partial sums: part[partial * PSTR + output] (an odd stride against bank conflicts)
+struct Smem {
+  union {
+    struct { alignas(128) u8 wb[SW * CHB]; uint32_t xd[72 * XS]; };              // weight ring; inputs of down (they overwrite the extra places)
+    struct { u8 qm[56 * TR]; alignas(16) float ps[2048]; };                      // scan of the latent cache: query matrix and a tile of cache rows; partial scores
+  };
+  alignas(16) uint32_t xs[32 * XS];                                              // inputs of the other GEMVs
+  alignas(16) float part[9 * 2 * PSTR * 4];                                      // partial sums of the GEMVs (directly behind xs: the MLA merge uses both as one array)
+  alignas(16) float sg[72], inv[72];                                             // by group of inputs: sum, factor from fixed point to float
+  alignas(16) float sw[20];                                                      // partial sums of the warps (18, 19 stay 0)
+  alignas(16) float own[4][4];                                                   // this SM's part of the current hidden, for the residual adds
+  float rms;                                                                     // RMSNorm factor of the stage: applied to the outputs of the GEMV, so its inputs need not wait for it
+  // attention
+  float hm[32], hf[32], hw[32];                                                  // by head: maximum of the scores so far, rescaling when it rises, sum of the weights
+  alignas(16) uint16_t pt[768];                                                  // heads x rows of the tile: attention weights (bf16)
+  float cc[16]; alignas(16) float bsum[20];                                      // KDA: partial sums of q.k, of the write strength
+  alignas(16) float4 sd[24][3];                                                  // by quad of q|k|v: conv over the older tokens, weight of the new one, shifted window; or rope cos, sin
+  // router
+  alignas(16) float lg[64]; float rs[4]; int tidx[8];                            // logits; partial sums of this SM's logit; missing experts
+  int idx[8]; float ew[8]; int pos[8], bad[8]; int nbad;                         // by slot: expert, mixing weight, rank of its number among the eight, was the prediction wrong; number of wrong ones
+  // share of this SM
+  int h0, hn, ka[2], ma[2];                                                      // first, count: quads of the hidden, of q|k|v|g, of q|kv_a
+  int rn, s0, sn;                                                                // count of the routed gate|up units; first, count of the shared ones
+  int nch, b1, nb, nlc;                                                          // expert chunks per layer; routed gate|up blocks: first of the second range, count; L chunks
+  uint32_t gp[576];                                                              // the gate|up item of each compute thread
+  // streamers
+  volatile int le[SW];                                                           // the chunk each of them works on: layer * 256 + chunk
+  volatile int got[SW + 2]; alignas(16) volatile int used[SW + 2][2];            // by place: number (+ 1) of the chunk it holds, and of the last one its readers are done with (down chunks have two reading warps)
+  volatile int arr;                                                              // number of chunks that have arrived from DRAM
+  alignas(16) float nh[4][4];                                                    // this SM's part of the hidden the next layer starts from
+  volatile int nready;                                                           // layers whose nh is there
+  int eidx[8], trust[4];                                                         // early guess of a layer's experts; by layer: how many slots of it this token relies on (0: none, 1: three, 2: six)
+  volatile int pready, rready;                                                   // layers whose predicted (pidx), real (idx) experts are known
+  volatile int hready;                                                           // layers whose hidden after the attention is there
+  volatile int eready;                                                           // layers whose early guess is known
+  volatile int scanned;                                                          // the scan of the latent cache no longer needs the ring
+  volatile int dsrc[24];                                                         // the expert whose down weights were copied, by slot and quad
+  alignas(16) int pidx[8]; volatile uint32_t sink[32];                           // sink: a store that depends on loaded data waits for them
+  alignas(16) u8 wm[(SW + 2) * 4 * 64];                                          // scales and zero points of the blocks in the ring
+};
+__device__ __forceinline__ bool xplace(int l, int e) { return l >= 1 && (uint32_t)(e - XE) < 2u; }
+__device__ __forceinline__ void item_meta_sm(Item& I, uint32_t sb, int at, int u, int g) { I.sz = lds2(SM(wm) + (at * 4 + u) * 64 + g * 8); }
+__device__ __forceinline__ float4 item_out(const Args& A, uint32_t sb, const Item& I, int4 a, int gx, bool bias) {      // bias: one of the partial sums of a group takes care of the zero point
+  return dequant(a, I.sz, A.sbase, asf(lds(SM(inv) + gx * 4)), bias ? (int)lds(SM(sg) + gx * 4) : 0);
+}
+__device__ __forceinline__ float sum_warps(uint32_t p) {      // of 18 partial sums
+  float4 s = ldsf4(p);
+  #pragma unroll
+  for (int i = 1; i < 5; i++) s = add(s, ldsf4(p + i * 16));
+  return hsum(s);
+}
+__device__ __forceinline__ float4 part_sum18(uint32_t p) {
+  float4 y[2] = {ldsf4(p), ldsf4(p + PSTR * 16)};
+  #pragma unroll
+  for (int j = 2; j < 18; j++) y[j & 1] = add(y[j & 1], ldsf4(p + j * (PSTR * 16)));
+  return add(y[0], y[1]);
+}
+template <int N, int U> __device__ __forceinline__ float4 part_sum(uint32_t p) {      // sum of N partial sums of one output quad, U at a time
+  float4 y = make_float4(0.f, 0.f, 0.f, 0.f);
+  #pragma unroll 1
+  for (int i = 0; i < N / U; i++, p += U * PSTR * 16) {
+    #pragma unroll
+    for (int j = 0; j < U; j++) y = add(y, ldsf4(p + j * (PSTR * 16)));
+  }
+  return y;
+}
+
+// ------------------------------------------------------------------ inputs of the GEMVs
+// Hidden state (a quad per thread, a group per warp), RMSNorm except for the common factor. The margin keeps values just below a power of two from rounding up to 2^15.
+__device__ __forceinline__ void norm_in(const Args& A, uint32_t sb, int t, int o, const u8* src, uint2 v, uint2 nw, float4* xo = nullptr) {
+  v = waitq(src, v, A.err);
+  const float4 h = q2f(v), x = mul(h, q2f(nw));
+  if (xo) *xo = x;
+  const float ho = dot(h, h); const Fix fh = fix22(redux_max(__float_as_uint(ho)));
+  const uint32_t mx = max(redux_max(__float_as_uint(amax(x))) + 0x400u, TINY); const float fs = scale_of(mx);
+  const uint32_t a = __float_as_uint(fmaf(x.x, fs, FIXK)), c = __float_as_uint(fmaf(x.y, fs, FIXK)), d = __float_as_uint(fmaf(x.z, fs, FIXK)), e = __float_as_uint(fmaf(x.w, fs, FIXK));
+  sts2(SM(xs) + (t >> 5) * (XS * 4) + (t & 31) * 8, make_uint2(lo2(a, c), lo2(d, e)));
+  const int s = redux_add((int)(a + c + d + e - 4u * FIXB));
+  if ((uint32_t)o < 4u) stsf4(SM(own) + o * 16, h);
+  const float ss = (float)redux_add(fx(ho, fh.s)) * fh.r;
+  if (!(t & 31)) { const uint32_t w4 = (t >> 5) * 4; sts(SM(sw) + w4, __float_as_uint(ss)); sts(SM(sg) + w4, s); sts(SM(inv) + w4, unscale_of(mx)); }
+}
+// 8 values per thread, a group per 16 lanes (group i >> 4), stored at xa
+__device__ __forceinline__ void group_in(uint32_t sb, uint32_t xa, int i, uint4 v) {
+  const float4 f = q2f(make_uint2(v.x, v.y)), g = q2f(make_uint2(v.z, v.w)); const uint32_t mb = __float_as_uint(fmaxf(amax(f), amax(g))); const bool hi = i & 16;
+  const uint32_t m0 = redux_max(hi ? 0u : mb), m1 = redux_max(hi ? mb : 0u), mx = max(hi ? m1 : m0, TINY); const float fs = scale_of(mx);
+  const uint32_t a = __float_as_uint(fmaf(f.x, fs, FIXK)), c = __float_as_uint(fmaf(f.y, fs, FIXK)), d = __float_as_uint(fmaf(f.z, fs, FIXK)), e = __float_as_uint(fmaf(f.w, fs, FIXK));
+  const uint32_t p = __float_as_uint(fmaf(g.x, fs, FIXK)), q = __float_as_uint(fmaf(g.y, fs, FIXK)), r = __float_as_uint(fmaf(g.z, fs, FIXK)), w = __float_as_uint(fmaf(g.w, fs, FIXK));
+  sts4(xa + (i >> 4) * (XS * 4) + (i & 15) * 16, make_uint4(lo2(a, c), lo2(d, e), lo2(p, q), lo2(r, w)));
+  const int s = (int)((a + c + d + e) + (p + q + r + w) - 8u * FIXB), s0 = redux_add(hi ? 0 : s), s1 = redux_add(hi ? s : 0);
+  if (!(i & 15)) { sts(SM(sg) + (i >> 4) * 4, hi ? s1 : s0); sts(SM(inv) + (i >> 4) * 4, unscale_of(mx)); }
+}
+
+// ------------------------------------------------------------------ MLA: absorbed query, latent-cache scan, pooling, value half
+// The heads are split over G groups of SMs (4 for short caches, else 2): an SM of group g scans its share of the cache rows for HG = 32 / G heads. Few heads per SM
+// keep the gathering of the query and the merge small, many heads keep the number of rows small. NB = 4 x 47, so G divides it.
+// This stage runs once per token, so its instructions come from L2 each time: short code beats unrolled code here.
+#define MG4 2256                                 // from this length on only 2 groups: a 47th of the rows would no longer fit into one tile of 48
+#define ZPART(A, s, i) ((u8*)(A).zpart + (size_t)((s).n0 * 32 + (s).h0) * 1024 + (i) * 16)     // piece i of this SM's contribution
+struct Share { int two, HG, N, g0, n0, h0, r0, nr; };   // two: only 2 groups; this SM: heads h0..h0 + HG, contribution n0 of N, cache rows r0..r0 + nr
+__device__ __forceinline__ Share mla_share(const Args& A, int b) {
+  Share s; const int two = A.L >= MG4; const uint32_t n = A.L + 1;
+  s.two = two; s.HG = 8 << two; s.N = 47 << two; s.g0 = b & (3 >> two); s.n0 = b >> (2 - two); s.h0 = s.g0 * s.HG;
+  s.r0 = (s.n0 * n >> two) / 47u; s.nr = (int)(((s.n0 + 1) * n >> two) / 47u) - s.r0; return s;
+}
+__device__ __forceinline__ float rcp(float x) { float r; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x)); return r; }
+// n <= 3 pieces per thread at once: whatever is still missing is asked for again in the same round
+template <int M> __device__ __forceinline__ void waitvs(const u8* const (&p)[M], uint4 (&v)[M], int* err) {
+  #pragma unroll 1
+  for (int n = 0;; n++) {
+    bool miss = false;
+    #pragma unroll
+    for (int u = 0; u < M; u++) if (p[u] && (v[u].y >= UNSET || v[u].w >= UNSET)) { miss = true; v[u] = ldv(p[u]); }
+    if (!__any_sync(0xffffffffu, miss)) break;
+    if (n > SPIN_LIMIT) { *(volatile int*)err = 8; break; }
+  }
+}
+__device__ __forceinline__ void mla_attention(const Args& A, uint32_t sb, Smem& m, u8* X) {
+  const int b = bid(), t = tid(), w = t >> 5, ln = t & 31, L = A.L, rA = t / 72, p0 = t % 72;    // a row = 72 pieces of 16 B: 0..63 latent, 64..71 rope key
+  const Share s = mla_share(A, b); const int two = s.two, HG = s.HG, nrb = 3 - two;              // a tile = nrb x 16 rows
+  // piece p0 of the cache rows r0 + rA + r, r = 0, 8, 16, ...: exists for r < nc (the new token's row is not in the cache yet)
+  const bool lat = p0 < 64; const int cs = lat ? 10 : 7, nc = min(s.nr, L - s.r0) - rA;
+  const size_t c0 = ((size_t)(s.r0 + rA) << cs) + (p0 & 63) * 16; const u8* const cp = (const u8*)(lat ? A.csrc : A.ksrc) + c0;
+  const u64 pol = L >= LCH_MIN ? pol_first() : pol_keep();
+  uint4 pc[6];                                                                                   // the next tile, on its way
+  #pragma unroll
+  for (int e = 0; e < 6; e++) { pc[e] = make_uint4(0, 0, 0, 0); if (e * 8 < nc && (e < 4 || !two)) pc[e] = ld16(cp + ((size_t)(e * 8) << cs), pol); }
+  // ---- absorb: Q[h][c] = sum_d q[h][d] * W_b[c][(h, d)], SM b < 128 owns (head b/4, latent group b%4)
+  if (b < 128 && t < 512) {
+    const uint4 w4 = ldc16(A.mbk + (size_t)b * 8192 + t * 16);
+    if (t < 32) {
+      const u8* src = X + X_A + qo((b >> 2) * 48 + t); const uint32_t sz = (b & 3) * 8192 + (b >> 2) * 256 + t * 4;
+      const uint2 v0 = ldq(src), sc = ldc8(A.bs + sz), z = ldc8(A.bz + sz);
+      const float4 q = mul(q2f(waitq(src, v0, A.err)), q2f(sc));
+      const uint32_t mx = max(redux_max(__float_as_uint(amax(q))) + 0x400u, TINY); const float fs = scale_of(mx);
+      const float4 x = mul(q, fs), y = q2f(z);
+      const int x0 = __float2int_rn(x.x), x1 = __float2int_rn(x.y), x2 = __float2int_rn(x.z), x3 = __float2int_rn(x.w);
+      sts2(SM(xs) + t * 8, make_uint2(lo2(x0, x1), lo2(x2, x3)));
+      const int bias = redux_add(x0 * (int)y.x + x1 * (int)y.y + x2 * (int)y.z + x3 * (int)y.w);
+      if (t == 0) { sts(SM(sg), bias); sts(SM(inv), unscale_of(mx)); }
+    }
+    SSYNC();
+    int4 a = make_int4(0, 0, 0, 0);
+    step32(a, w4, lds4(SM(xs) + (t & 15) * 16));
+    const bool hi = t & 16; a = make_int4(half_add(a.x, hi), half_add(a.y, hi), half_add(a.z, hi), half_add(a.w, hi));
+    const int bias = (int)lds(SM(sg));
+    if ((t & 15) == 0) stq(X + X_Q + qo(b * 32 + (t >> 4)), f2q(raw(make_int4(a.x - bias, a.y - bias, a.z - 16 * bias, a.w - 16 * bias), asf(lds(SM(inv))))));
+  }
+  // ---- scan the latent cache: query matrix [HG heads][512 latent | 64 rope] and tile as bf16, 8 values per piece
+  const uint32_t qp = SM(qm) + rA * TR + p0 * 16, tile = SM(qm) + HG * TR, tp = qp + HG * TR;
+  {
+    uint4 v[2] = {}; const u8* src[2] = {};
+    src[0] = X + (lat ? X_Q + vo((s.h0 + rA) * 64 + p0) : X_A + vo((s.h0 + rA) * 24 + p0 - 48)); if (two) src[1] = src[0] + (lat ? vo(8 * 64) : vo(8 * 24));
+    #pragma unroll
+    for (int u = 0; u < 2; u++) if (src[u]) v[u] = ldv(src[u]);
+    waitvs<2>(src, v, A.err);
+    #pragma unroll
+    for (int u = 0; u < 2; u++) if (!u || two) sts4(qp + u * (8 * TR), v[u]);
+  }
+  if (t < 32) { sts(SM(hm) + t * 4, __float_as_uint(-1e30f)); sts(SM(hw) + t * 4, 0); }      // (finite: with less than 47 tokens some SMs have no rows, and inf - inf would spoil their weights)
+  float z[4][4];
+  #pragma unroll
+  for (int i = 0; i < 16; i++) z[i >> 2][i & 3] = 0.f;
+  #pragma unroll 1
+  for (int r = 0;; r += 32) {                      // the long caches take several tiles of 32 rows, always one ahead
+    #pragma unroll
+    for (int e = 0; e < 6; e++) if (e < 4 || !two) sts4(tp + e * (8 * TR), pc[e]);
+    const int fr = L - s.r0 - r - rA;              // the new token's row comes straight from its projection
+    if ((uint32_t)fr < 16u * nrb && !(fr & 7)) { const u8* src = X + X_A + vo(768 + p0); sts4(tp + fr * TR, waitv(src, ldv(src), A.err)); }
+    if (A.csrc != A.cdst && !s.g0) {                         // a state of the caller's: its rows move into the resident cache on the way
+      #pragma unroll 1
+      for (int e = 0; e < 16 * nrb; e += 8) if (r + e < nc) st16((u8*)(lat ? A.cdst : A.kdst) + c0 + ((size_t)(r + e) << cs), lds4(tp + e * TR), pol);
+    }
+    const bool more = two && r + 32 < s.nr;
+    if (more) {
+      #pragma unroll
+      for (int e = 0; e < 4; e++) { pc[e] = make_uint4(0, 0, 0, 0); if (r + 32 + e * 8 < nc) pc[e] = ld16(cp + ((size_t)(r + 32 + e * 8) << cs), pol); }
+    }
+    BSYNC();
+    if (w < 12 + 4 * two) {                        // scores: warp (rb, hb, kk) does 16 rows x 8 heads over channels 144 kk..+144
+      const int u = w >> 2, hb = two ? u >> 1 : 0, rb = two ? u & 1 : u;
+      uint32_t pa = tile + (rb * 16 + (ln & 15)) * TR + (w & 3) * 288 + (ln >> 4) * 16, pq = SM(qm) + (hb * 8 + (ln & 7)) * TR + (w & 3) * 288 + ((ln >> 3) & 1) * 16;
+      float c[4] = {0.f, 0.f, 0.f, 0.f};
+      #pragma unroll 1
+      for (int k = 0; k < 9; k++, pa += 32, pq += 32) { uint32_t a[4], q[2]; ldm4s(a, pa); ldm2s(q, pq); mma(c, a, q[0], q[1]); }
+      #pragma unroll
+      for (int i = 0; i < 4; i++) sts(SM(ps) + (w * 128 + i * 32 + ln) * 4, __float_as_uint(c[i]));
+    }
+    BSYNC();
+    if (t < 256) {                                 // softmax, continued over the tiles: HG / 8 heads per warp, a lane has two rows of one head
+      const int hd = (w << two) + (ln & two), rp = ln >> two, rb = rp >> 3, rw = rp + rb * 8;
+      const uint32_t pa = SM(ps) + ((rb + (hd >> 3) * nrb) * 512 + (hd & 1) * 32 + (rp & 7) * 4 + ((hd >> 1) & 3)) * 4;
+      float s0 = 0.f, s1 = 0.f;
+      #pragma unroll
+      for (int i = 0; i < 4; i++) { s0 += asf(lds(pa + i * 512)); s1 += asf(lds(pa + i * 512 + 256)); }
+      const float scale = 0.07216878364870322f, ya = r + rw < s.nr ? s0 * scale : -INFINITY, yb = r + rw + 8 < s.nr ? s1 * scale : -INFINITY;
+      const bool hi = ln & two; const uint32_t mk = order_of(fmaxf(ya, yb)), m0 = redux_max(hi ? 0u : mk), m1 = redux_max(hi ? mk : 0u); const float mx = from_order(hi ? m1 : m0);
+      const float mo = asf(lds(SM(hm) + hd * 4)), mn = fmaxf(mo, mx), f = __expf(mo - mn);
+      const uint32_t ba = f2bf(__expf(ya - mn)), bb = f2bf(__expf(yb - mn));
+      const float ws = (float)half_add(fx(lof(ba) + lof(bb), 1048576.f), hi) * 9.5367431640625e-7f;
+      if (rb < nrb) { uint16_t* pt = m.pt + hd * nrb * 16 + rw; pt[0] = ba; pt[8] = bb; }
+      const float wo = asf(lds(SM(hw) + hd * 4));
+      __syncwarp();
+      if (rp == 0) { sts(SM(hm) + hd * 4, __float_as_uint(mn)); sts(SM(hf) + hd * 4, __float_as_uint(f)); sts(SM(hw) + hd * 4, __float_as_uint(wo * f + ws)); }
+    }
+    BSYNC();
+    if (w < 16) {                                  // pooled latent: heads x channels 32 w..+32 += P^T x tile
+      float f0 = asf(lds(SM(hf) + (ln >> 2) * 4)), f1 = asf(lds(SM(hf) + (ln >> 2) * 4 + 32));
+      uint32_t pb = tile + (ln & 15) * TR + w * 64 + (ln >> 4) * 16, pp = SM(pt) + (ln & 15) * nrb * 32 + (ln >> 4) * 16;
+      #pragma unroll 1
+      for (int rb = 0; rb < nrb; rb++, pb += 16 * TR, pp += 32) {
+        uint32_t bt[2][4], a[4]; ldm4ts(bt[0], pb); ldm4ts(bt[1], pb + 32); ldm4s(a, pp);
+        #pragma unroll
+        for (int n8 = 0; n8 < 4; n8++) {
+          z[n8][0] *= f0; z[n8][1] *= f0; z[n8][2] *= f1; z[n8][3] *= f1;
+          mma(z[n8], a, bt[n8 >> 1][(n8 & 1) * 2], bt[n8 >> 1][(n8 & 1) * 2 + 1]);
+        }
+        f0 = f1 = 1.f;
+      }
+    }
+    BSYNC();
+    if (!more) break;
+  }
+  // this SM's contribution: the mean latent under its own softmax, and the log of its total weight. Both use the "0xFFFF = not written yet" protocol, no flags.
+  if (w < 16) {   // transposed through smem so that it leaves as contiguous full lines
+    #pragma unroll
+    for (int hi = 0; hi < 2; hi++) {
+      const int hd = (ln >> 2) + hi * 8; const float hw = asf(lds(SM(hw) + hd * 4)), iv = hw > 0.f ? rcp(hw) : 0.f; const uint32_t p = SM(qm) + hd * 1024 + w * 64 + (ln & 3) * 4;
+      #pragma unroll
+      for (int n8 = 0; n8 < 4; n8++) sts(p + n8 * 16, f2bf2(z[n8][hi * 2] * iv, z[n8][hi * 2 + 1] * iv));
+    }
+  }
+  if (t < HG) str4((u8*)A.zlog + ((s.h0 + t) * 256 + s.n0) * 4, __float_as_uint(asf(lds(SM(hm) + t * 4)) + __logf(asf(lds(SM(hw) + t * 4)))));
+  BSYNC();
+  #pragma unroll 1
+  for (int i = t; i < HG * 64; i += TC) stv(ZPART(A, s, i), lds4(SM(qm) + i * 16));
+  BSYNC();
+  if (t == 0) { RELEASE(); m.scanned = 1; }   // hand wb back to the weight ring
+  // ---- merge the contributions: SM b < 128 owns (head b/4, latent group b%4)
+  if (b < 128) {
+    // value half of kv_b: value channels 32*(b%4)..+32 = 8 quads (one per warp) x 4 latent groups x 16 steps
+    const int vs = t & 15;
+    uint4 v[3] = {}; const u8* zq[3] = {}; const int rq = t >> 4;      // N <= 94 contributions, 36 groups of 16 lanes, 128 channels each
+    #pragma unroll
+    for (int u = 0; u < 3; u++) if (rq + u * 36 < s.N) { zq[u] = (const u8*)A.zpart + (size_t)(rq + u * 36) * 32768 + b * 256 + vs * 16; v[u] = ldv(zq[u]); }
+    const uint32_t lw = SM(part) + 6240;                               // log weights of the contributions
+    if (t < 128) {
+      uint32_t y = 0xff800000u;
+      if (t < s.N) {
+        const u8* p = (const u8*)A.zlog + ((b >> 2) * 256 + t) * 4; const uint32_t lanes = __activemask(); int n = 0; y = ldr4(p);
+        #pragma unroll 1
+        while (__any_sync(lanes, y == ~0u)) { if (++n > SPIN_LIMIT) { *(volatile int*)A.err = 4; break; } if (y == ~0u) y = ldr4(p); }
+      }
+      sts(lw + t * 4, y);
+    }
+    BSYNC();
+    float e[3], M = -INFINITY, den = 0.f;
+    #pragma unroll
+    for (int u = 0; u < 3; u++) { e[u] = asf(lds(lw + (u * 32 + ln) * 4)); M = fmaxf(M, e[u]); }
+    M = from_order(redux_max(order_of(M)));
+    #pragma unroll
+    for (int u = 0; u < 3; u++) den += __expf(e[u] - M);
+    den = (float)redux_add(fx(den, 1048576.f)) * 9.5367431640625e-7f;
+    waitvs<3>(zq, v, A.err);
+    float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), a1 = a0;
+    #pragma unroll
+    for (int u = 0; u < 3; u++) {
+      const float f = __expf(asf(lds(lw + (rq + u * 36) * 4)) - M); const uint4 y = v[u];
+      a0 = add(a0, mul(q2f(make_uint2(y.x, y.y)), f)); a1 = add(a1, mul(q2f(make_uint2(y.z, y.w)), f));
+    }
+    const uint32_t zp = SM(xs) + 1152;                                 // 18 x 128 partial sums, behind the 4 input groups written below
+    a0 = add(a0, xlane(a0, 16)); a1 = add(a1, xlane(a1, 16));
+    if (!(t & 16)) { stsf4(zp + w * 512 + vs * 32, a0); stsf4(zp + w * 512 + vs * 32 + 16, a1); }
+    BSYNC();
+    uint4 vw[2] = {}; Item I[2] = {};
+    if (t < 256) {
+      #pragma unroll
+      for (int u = 0; u < 2; u++) {
+        const int it = b * 32 + w * 4 + (ln >> 4) + u * 2;
+        vw[u] = ldc16(A.mbv + (size_t)b * 8192 + item_off(it & 31, vs)); I[u].sz = ldc8(A.mbv + 128 * 8192 + it * 8);
+      }
+    }
+    if (t < 32) {
+      float4 y = make_float4(0.f, 0.f, 0.f, 0.f); uint32_t p = zp + t * 16;
+      #pragma unroll 1
+      for (int i = 0; i < 3; i++, p += 6 * 512) {
+        #pragma unroll
+        for (int j = 0; j < 6; j++) y = add(y, ldsf4(p + j * 512));
+      }
+      stq(X + X_Z + qo(b * 32 + t), f2q(mul(y, rcp(den))));
+    }
+    // The inputs of the last step stand in groups 64 .. 67 of xd: nothing separates it from the next stage, whose first warps already fill xs while others are still computing here.
+    if (t < 64) { const u8* src = X + X_Z + vo((b >> 2) * 64 + t); group_in(sb, SM(xd), 1024 + t, waitv(src, ldv(src), A.err)); }
+    BSYNC();
+    if (t < 256) {
+      float4 y = make_float4(0.f, 0.f, 0.f, 0.f);
+      #pragma unroll
+      for (int u = 0; u < 2; u++) {
+        const int g = 64 + (ln >> 4) + u * 2; int4 a = make_int4(0, 0, 0, 0);
+        step32(a, vw[u], lds4(SM(xd) + g * (XS * 4) + vs * 16)); y = add(y, item_out(A, sb, I[u], a, g, !vs));
+      }
+      y = warp_sum(y);
+      if (!ln) stq(X + X_O + qo(b * 8 + w), f2q(y));
+    }
+  }
+}
+// everybody has merged this SM's contribution: back to "not written yet"
+__device__ __forceinline__ void mla_unset(const Args& A) {
+  const Share s = mla_share(A, bid()); const int t = tid();
+  #pragma unroll 1
+  for (int i = t; i < s.HG * 64; i += TC) stv(ZPART(A, s, i), make_uint4(~0u, ~0u, ~0u, ~0u));
+  if (t < s.HG) str4((u8*)A.zlog + ((s.h0 + t) * 256 + s.n0) * 4, ~0u);
+}
+
+// ------------------------------------------------------------------ schedule of the streamers (chunk numbers within a layer)
+#define FL 4                                     // chunks in flight per SM; one more on the SMs with four hidden quads
+#define WN 4                                     // requests in flight per lane of a streamer
+#define PK 4                                     // gate|up chunks of the MLA layer that wait in L2, because the scan occupies the ring
+#define UE ((UA * NB + 255) / 256)               // the first UA units of the SMs belong to so many slots ...
+#define EC (UA * 36 / 32)                        // ... and fill so many whole chunks
+#define EC1 4                                    // chunks that belong to the first three slots only
+#define PS 4                                     // the streamer of this chunk sends the SM's share of the full prediction,
+#define PW 6                                     // the one of this chunk reads the prediction when it relies on three early slots,
+#define PW2 9                                    // the one of this chunk when it relies on six
+#define GS 12                                    // the streamer of this chunk sends the share of the next layer's early guess
+#define KE 3                                     // so many of the NK0 K chunks (see k_chunk) are fetched at the end of the previous token
+
+// ------------------------------------------------------------------ KDA: recurrent state update + readout
+// SM b < 128 owns head b/4, value columns 32*(b%4)..+32: 8 state rows per thread
+__device__ __forceinline__ void kda_state(const Args& A, Smem& m, uint32_t sb, int l, u8* X) {
+  const int b = bid(), t = tid(), h = b >> 2, sl = b & 3, w = t >> 5, ln = t & 31;
+  float s[8]; const int so = h * 16384 + w * 8 * 128 + sl * 32 + ln; const float* const Si = A.S[l] + so; float* const Sp = A.So[l] + so; const u64 spol = Si == Sp ? pol_last() : pol_first();
+  #pragma unroll
+  for (int i = 0; i < 8; i++) s[i] = ldf32(Si + i * 128, spol);
+  const float beta = 1.f / (1.f + __expf(-lof(f2bf(sum_warps(SM(bsum)) * m.rms))));
+  float* kq = (float*)m.xs;                      // [0..127] q, [128..] k, [256..] decay, [384..415] v
+  if (t < 128) {        // (the last warp has 8 values, 4 times)
+    const u8* src = X + X_A + qo((t < 32 ? 0 : t < 64 ? 1024 : t < 96 ? 3072 : 2048) + h * 32 + (t < 96 ? (t & 31) : sl * 8 + (t & 7)));
+    float4 f = q2f(waitq(src, ldq(src), A.err));
+    if (t < 32) f = mul(f, 0.08838834764831845f);
+    if (t >= 64 && t < 96) { // exp(-softplus(g)) = 1 / (1 + e^g)
+      f.x = 1.f / (1.f + __expf(f.x)); f.y = 1.f / (1.f + __expf(f.y)); f.z = 1.f / (1.f + __expf(f.z)); f.w = 1.f / (1.f + __expf(f.w));
+    }
+    if (t < 104) ((float4*)kq)[t] = f;
+  }
+  SSYNC();
+  float *P = m.part, *Uo = m.part + 512;
+  {
+    float pr = 0.f, uo = 0.f, cc = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+      const int dk = w * 8 + i;
+      const float q = kq[dk], k = kq[128 + dk];
+      s[i] *= kq[256 + dk];
+      pr = fmaf(s[i], k, pr); uo = fmaf(s[i], q, uo); cc = fmaf(q, k, cc);
+    }
+    P[t] = pr; Uo[t] = uo;
+    if (ln == 0) m.cc[w] = cc;
+  }
+  SSYNC();
+  float pr = 0.f;
+  #pragma unroll
+  for (int i = 0; i < 16; i++) pr += P[i * 32 + ln];
+  const float dl = beta * (kq[384 + ln] - pr);
+  if (w == 0) {
+    float uo = 0.f, cc = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 16; i++) { uo += Uo[i * 32 + ln]; cc += m.cc[i]; }
+    // 4 lanes -> one quad
+    uint32_t v = f2bf(uo + cc * dl);
+    v |= __shfl_down_sync(0xffffffffu, v, 1) << 16;
+    const uint32_t v2 = __shfl_down_sync(0xffffffffu, v, 2);
+    if ((ln & 3) == 0) stq(X + X_O + qo(h * 32 + sl * 8 + (ln >> 2)), make_uint2(v, v2));
+  }
+  #pragma unroll
+  for (int i = 0; i < 8; i++) { const float v = fmaf(kq[128 + w * 8 + i], dl, s[i]); stf32(Sp + i * 128, v, pol_last()); }
+  SSYNC();   // xs is about to be reused
+}
+
+// K chunks: the first of an SM's q|k|v|g chunks in layer 0 (warps 1 .. NK0) do not stay in L2, that leaves room for other resident data. They stand at the end of the tensor, all
+// others have moved up. The first KE of them are fetched at the end of the token before, the others at the start of the token.
+__device__ __forceinline__ const u8* k_chunk(const Args& A, int b, int j) { return A.k1[0] + (size_t)(2304 - NB * NK0 + b * NK0 + j) * CHB; }
+
+// ------------------------------------------------------------------ k = 0: norm, q|k|v|g (KDA) or q|kv_a (MLA), then the attention itself
+// A thread's share of the first GEMV of a layer: output quad q, input group gx, 16 steps (KDA) or 8 (MLA). Its first 8 steps are requested at the end of the previous
+// layer, as soon as the thread has nothing left to do there.
+struct First { uint2 bw; Item I; uint4 v[4]; int q, gx, s0; bool act; u64 pol; };
+__device__ __forceinline__ void first_start(const Args& A, uint32_t sb, int t, int l, First& P) {
+  const bool kda = l < 3;
+  const uint32_t cf = kda ? SM(ka) : SM(ma); const int lo = lds(cf) * 18, it = kda ? (lo & ~31) + t : (lo & ~15) + (t >> 1);
+  P.s0 = kda ? 0 : (t & 1) * 8; P.q = (uint32_t)it / 18u; P.gx = it - P.q * 18; P.act = (uint32_t)(it - lo) < (uint32_t)lds(cf + 4) * 18; P.pol = kda ? pol_last() : pol_keep();
+  int shift = 0;
+  if (!l) {
+    const int kc = (t >> 5) - 1, k0 = bid() * NK0;
+    shift = kc < 0 ? k0 : kc < NK0 ? (it >> 5) - (2304 - NB * NK0 + k0 + kc) : k0 + NK0;
+    if ((uint32_t)kc < NK0) P.pol = pol_first();
+  }
+  if (P.act) {
+    item_start(P.I, A.k1[l], kda ? 2304 : 945, it, P.s0, P.pol, shift);
+    #pragma unroll
+    for (int u = 0; u < 4; u++) P.v[u] = ld16(P.I.p + (4 + u) * 128, P.pol);
+  }
+  P.bw = make_uint2(0, 0); if (kda && bid() < 128) P.bw = ldc8((const uint2*)A.beta[l] + (bid() >> 2) * 576 + t);      // write strength of this SM's head: a small GEMV on the side
+}
+__device__ __forceinline__ float4 silu(float4 s) { return make_float4(s.x / (1.f + __expf(-s.x)), s.y / (1.f + __expf(-s.y)), s.z / (1.f + __expf(-s.z)), s.w / (1.f + __expf(-s.w))); }
+__device__ __forceinline__ void stage_qkv(const Args& A, Smem& m, uint32_t sb, int t0, int l, u8* X, uint2 nw, First& P) {
+  const int t = opaque(t0), b = bid(), o = t - 448; const bool kda = l < 3;
+  u8* const Xp = l ? X - XBYTES : X + 3 * XBYTES;                              // buffers of the previous layer, or of the previous token's last layer
+  const u8* src = Xp + X_HO + qo(t); const uint2 v = ldq(src);
+  const uint32_t cf = kda ? SM(ka) : SM(ma); const int h0 = lds(SM(h0)), q0 = lds(cf), nq = lds(cf + 4);
+  float4 x; norm_in(A, sb, t, t - h0, src, v, nw, &x);
+  BSYNC();
+  float4 y = make_float4(0.f, 0.f, 0.f, 0.f);
+  if (P.act) {
+    const int4 a = run_l2w(P.I, P.v, kda ? 2 : 1, SM(xs) + P.gx * (XS * 4) + P.s0 * 16, P.pol); y = item_out(A, sb, P.I, a, P.gx, !P.s0);
+  } else if (o >= 0) {
+    if (o == 64) m.rms = rsqrtf(sum_warps(SM(sw)) * (1.f / D) + 1.0e-6f);
+    // everyone has consumed the previous layer's buffers: hand them back
+    const int hn = lds(SM(hn)), rn = lds(SM(rn)), sq = lds(SM(s0)), sn = lds(SM(sn));
+    if (o < rn + sn) unset(Xp + X_MID + qo(o < rn ? unit_of(b, o) : 2048 + sq + o - rn));
+    if (o < hn) unset(Xp + X_HM + qo(h0 + o));
+    if (b < 64 && o < 8) st1(Xp + X_LOG + (o << 10) + b * 2, 0xffffu);
+    if (b >= 60 && b < 124 && o < 16) stq(Xp + (b < 92 ? X_ACC : X_ACE - (32 << 10)) + ((b - 60) << 10) + o * 8, make_uint2(0, 0));
+    const int q = q0 + o; const uint32_t sd = SM(sd) + o * 48;
+    if (kda) {
+      if (o < nq && q < 3072) {      // short conv: what the three older tokens contribute
+        const u8 *s = A.cst[l][q >> 10] + (q & 1023) * 8, *w = (const u8*)A.conv[l] + q * 32;
+        const uint2 c0 = ldc8(s), c1 = ldc8(s + 8192), c2 = ldc8(s + 16384); const uint4 wa = ldc16(w), wb = ldc16(w + 16);
+        const float4 f0 = q2f(c0), f1 = q2f(c1), f2 = q2f(c2);
+        stsf4(sd, make_float4(f0.x * lof(wa.x) + f1.x * hif(wa.x) + f2.x * lof(wa.y), f0.y * lof(wa.z) + f1.y * hif(wa.z) + f2.y * lof(wa.w),
+                              f0.z * lof(wb.x) + f1.z * hif(wb.x) + f2.z * lof(wb.y), f0.w * lof(wb.z) + f1.w * hif(wb.z) + f2.w * lof(wb.w)));
+        stsf4(sd + 16, make_float4(hif(wa.y), hif(wa.w), hif(wb.y), hif(wb.w))); sts4(sd + 32, make_uint4(c1.x, c1.y, c2.x, c2.y));
+      }
+    } else if (o < nq) {
+      const int c = q < 1536 ? (q % 48) * 4 - 128 : (q - 1536) * 4 - 512;   // >= 0: rope channels c..c+3
+      if (c >= 0) {
+        float r[4];
+        #pragma unroll
+        for (int e = 0; e < 2; e++) {   // reduce mod 2 pi, then the short-range hardware sin / cos
+          const float an = (float)A.L * A.invf[(c >> 1) + e], kk = rintf(an * 0.159154943f), ar = fmaf(kk, 1.74845553e-7f, fmaf(kk, -6.28318548f, an));
+          r[e * 2] = __cosf(ar); r[e * 2 + 1] = __sinf(ar);
+        }
+        stsf4(sd, make_float4(r[0], r[1], r[2], r[3]));
+      }
+    }
+  }
+  if (kda) { const float s = warp_sum(dot(x, q2f(P.bw))); if (!(t & 31)) sts(SM(bsum) + (t >> 5) * 4, __float_as_uint(s)); } else y = add(y, xlane(y, 1));
+  if (P.act && (kda || !(t & 1))) stsf4(SM(part) + (P.gx * PSTR + P.q - q0) * 16, y);
+  BSYNC();
+  if ((uint32_t)o < (uint32_t)nq) {      // reduce and publish this SM's outputs, one quad per thread
+    const int q = q0 + o; const uint32_t sd = SM(sd) + o * 48; uint2 v = f2q(mul(part_sum18(SM(part) + o * 16), asf(lds(SM(rms))))); const float4 r = q2f(v), c0 = ldsf4(sd);
+    if (kda) {
+      if (q < 3072) {   // short conv + SiLU
+        uint2* p = (uint2*)(A.cst[l][q >> 10] + (q & 1023) * 8); const uint4 cw = lds4(sd + 32);
+        p[0] = make_uint2(cw.x, cw.y); p[1024] = make_uint2(cw.z, cw.w); p[2048] = v;
+        v = f2q(silu(add(c0, mul(r, ldsf4(sd + 16)))));
+      }
+    } else {
+      const int c = q < 1536 ? (q % 48) * 4 - 128 : (q - 1536) * 4 - 512;
+      if (c >= 0) v = f2q(make_float4(r.x * c0.x - r.y * c0.y, r.y * c0.x + r.x * c0.y, r.z * c0.z - r.w * c0.w, r.w * c0.z + r.z * c0.w));
+      if (q >= 1536) { if (c < 0) *(uint2*)(A.cdst + (size_t)A.L * 512 + c + 512) = v; else *(uint2*)(A.kdst + (size_t)A.L * 64 + c) = v; }
+    }
+    stq(X + X_A + qo(q), v);
+  }
+  if (kda) { if (b < 128 && t < 512) kda_state(A, m, sb, l, X); } else mla_attention(A, sb, m, X);
+}
+
+// ------------------------------------------------------------------ k = 1: o_proj + residual
+__device__ __forceinline__ void stage_o(const Args& A, Smem& m, uint32_t sb, int t0, int l, u8* X) {
+  const int t = opaque(t0);
+  const int h0 = lds(SM(h0)), hn = lds(SM(hn)), q = t >> 7, gx = (t >> 2) & 31, s0 = (t & 3) * 4; const bool act = q < hn;
+  Item I = {};      // (set on every path, or its registers would stay reserved around the whole loop)
+  if (t < 512) {
+    const u8* src = X + X_O + vo(t); const uint4 v = ldv(src);
+    if (act) item_start(I, A.ko[l], 576, (h0 + q) * 32 + gx, s0, l < 3 ? pol_last() : pol_keep());
+    group_in(sb, SM(xs), t, waitv(src, v, A.err));
+  }
+  BSYNC();
+  if (act) {
+    int4 a = make_int4(0, 0, 0, 0); const uint32_t xa = SM(xs) + gx * (XS * 4) + s0 * 16;
+    #pragma unroll
+    for (int u = 0; u < 4; u++) step32(a, I.w[u], lds4(xa + u * 16));
+    float4 y = item_out(A, sb, I, a, gx, !s0);
+    y = warp_sum(y);
+    if (!(t & 31)) stsf4(SM(part) + (((t >> 5) & 3) * PSTR + q) * 16, y);
+  } else if (t >= 512) {
+    const int o = t - 512, b = bid(); const uint32_t cf = l < 3 ? SM(ka) : SM(ma);
+    if (o < (int)lds(cf + 4)) unset(X + X_A + qo(lds(cf) + o));
+    if (o < hn) unset((l ? X - XBYTES : X + 3 * XBYTES) + X_HO + qo(h0 + o));
+    if (l == 3 && b < 128 && o < 32) { unset(X + X_Q + qo(b * 32 + o)); unset(X + X_Z + qo(b * 32 + o)); }
+  }
+  BSYNC();
+  if (t < hn) stq(X + X_HM + qo(h0 + t), f2q(add(ldsf4(SM(own) + t * 16), rbf(part_sum<4, 4>(SM(part) + t * 16)))));
+}
+
+// ------------------------------------------------------------------ k = 2: norm, gate|up of the 8 predicted experts and the shared one, real router on the side
+// Thread t: 0..415 routed (the first UA * 36 threads the first range, in whole blocks; then the second range), 416..511 the shared expert.
+// Packed: item 14 bits | slot 4 | input group 5 | output 5 | - | valid
+__device__ __forceinline__ uint32_t gu_pack(int t) {
+  const int b = bid(), sh = t >= 416;
+  const bool one = t < UA * 36; int i, k;      // item among all items of its range; number of the unit within the SM
+  if (one) { i = (b + NB * (t / 72)) * 72 + t % 72; k = t / 36; }
+  else { const int u0 = sh ? sq0(b) : uq0(b), u1 = sh ? sq0(b + 1) : uq0(b + 1); i = ((u0 * 36) & ~7) + t - (sh ? 416 : UA * 36); if (i < u0 * 36 || i >= u1 * 36 || t >= 512) return 0; k = i / 36 - u0 + (sh ? rq0(b + 1) - rq0(b) : UA); }
+  const int slot = sh ? 8 : i / 9216, it = sh ? i : i - slot * 9216, u = i / 36, r = i - u * 36, up = r >= 18;
+  return 0x80000000u | it | slot << 14 | (up ? r - 18 : r) << 18 | (k * 2 + up) << 23;
+}
+__device__ __forceinline__ uint32_t redux_or(uint32_t v) { uint32_t r; asm volatile("redux.sync.or.b32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(v)); return r; }
+// Runs on warps 16, 17 while the other warps already compute gate|up for the predicted experts: finish the real router, take its top-8 and check the guess.
+// Slots that guessed wrong get the missing experts and are recomputed by the caller. r: RMSNorm factor
+__device__ __forceinline__ void router_side(const Args& A, Smem& m, uint32_t sb, int l, u8* X, float r) {
+  const int k = tid() - 512, ln = k & 31, b = bid();
+  if (b < 64) {   // SM b owns expert b's logit
+    // The reference multiplies the normalised input rounded to bf16: reproduce that rounding, near-ties between logits depend on it.
+    // Every lane has 4 inputs and their weights in the places of row g and column g of a matrix product (g = lane / 4), so the diagonal of the result holds the sums.
+    float c[4] = {0.f, 0.f, 0.f, 0.f}; uint2 w[9];
+    #pragma unroll
+    for (int i = 0; i < 9; i++) w[i] = ldc8((const uint2*)A.router[l] + b * 576 + k + 64 * i);
+    #pragma unroll
+    for (int i = 0; i < 9; i++) {
+      const int g = (k >> 5) + 2 * i; const uint2 x = lds2(SM(xs) + g * (XS * 4) + ln * 8); const float f = asf(lds(SM(inv) + g * 4)) * r;
+      const uint2 h = f2q(make_float4((float)(short)x.x * f, (float)((int)x.x >> 16) * f, (float)(short)x.y * f, (float)((int)x.y >> 16) * f));
+      const uint32_t a[4] = {h.x, 0u, h.y, 0u}; mma(c, a, w[i].x, w[i].y);
+    }
+    float s = (ln >> 3) == (ln & 3) ? ((ln >> 2) & 1 ? c[1] : c[0]) : 0.f;
+    s = warp_sum(s);
+    if (!ln) sts(SM(rs) + (k >> 5) * 4, __float_as_uint(s));
+    RSYNC();
+    if (k < 8) st1(X + X_LOG + (k << 10) + b * 2, f2bf(asf(lds(SM(rs))) + asf(lds(SM(rs) + 4))));
+  }
+  if (k < 32) {
+    const u8* p = X + X_LOG + ((b & 7) << 10) + ln * 2; uint32_t v0 = 0xffffu, v1 = 0xffffu;
+    #pragma unroll 1
+    for (int n = 0; __any_sync(0xffffffffu, v0 == 0xffffu || v1 == 0xffffu); n++) { if (n > SPIN_LIMIT) { *(volatile int*)A.err = 3; break; } v0 = ldr2(p); v1 = ldr2(p + 64); }
+    sts(SM(lg) + ln * 4, v0 << 16); sts(SM(lg) + ln * 4 + 128, v1 << 16);
+    // integers in the order of the logits, ties: lower index first
+    uint32_t k0 = ((v0 & 0x8000u ? ~v0 & 0xffffu : v0 | 0x8000u) << 6 | (63 - ln)) + 64, k1 = ((v1 & 0x8000u ? ~v1 & 0xffffu : v1 | 0x8000u) << 6 | (31 - ln)) + 64; int te = 0;
+    #pragma unroll 1
+    for (int j = 0; j < 8; j++) { const uint32_t kk = redux_max(max(k0, k1)); if (k0 == kk) k0 = 0; if (k1 == kk) k1 = 0; if (ln == j) te = 63 - (kk & 63); }
+    // te: expert of rank ln < 8, pe: the one slot ln guessed. Compare as sets of 64
+    const bool in = ln < 8; const int pe = lds(SM(pidx) + (ln & 7) * 4), ee = lds(SM(eidx) + (ln & 7) * 4);
+    const uint32_t T0 = redux_or(in && te < 32 ? 1u << te : 0u), T1 = redux_or(in && te >= 32 ? 1u << (te & 31) : 0u), P0 = redux_or(in && pe < 32 ? 1u << pe : 0u), P1 = redux_or(in && pe >= 32 ? 1u << (pe & 31) : 0u);
+    const bool miss = in && !((te < 32 ? P0 : P1) >> (te & 31) & 1u), bad = in && !((pe < 32 ? T0 : T1) >> (pe & 31) & 1u); const uint32_t lt = (1u << ln) - 1u, mb = __ballot_sync(0xffffffffu, bad);
+    const uint32_t mm = __ballot_sync(0xffffffffu, miss); if (miss) sts(SM(tidx) + __popc(mm & lt) * 4, te);      // the n-th wrong slot gets the n-th missing expert
+    __syncwarp();
+    const int e = bad ? (int)lds(SM(tidx) + __popc(mb & lt) * 4) : pe;
+    // Which expert is in which slot depends on the predictions; the result must not. So the weights are summed in fixed point, and stage_down adds up the experts in the order of their numbers.
+    const float g = in ? asf(lds(SM(lg) + e * 4)) : -INFINITY, w = __expf(g - from_order(redux_max(order_of(g)))), s8 = (float)redux_add(fx(w, 1048576.f)) * 9.5367431640625e-7f;
+    if (in) {
+      sts(SM(idx) + ln * 4, e); sts(SM(ew) + ln * 4, __float_as_uint(w * rcp(s8) * 2.446f)); sts(SM(bad) + ln * 4, bad);
+      sts(SM(pos) + ln * 4, __popcll(((u64)T1 << 32 | T0) & ((1ull << e) - 1ull)));
+    }
+    const uint32_t me = __ballot_sync(0xffffffffu, in && !((ee < 32 ? T0 : T1) >> (ee & 31) & 1u));      // early guesses that were wrong
+    if (!ln) {
+      sts(SM(nbad), __popc(mb));
+      // How far the next token may trust the early guess of this layer: as far as it was right this time. One SM writes that, all read it at the start of the next token
+      // (two copies, used in turn). A state from outside starts without trust, so its second token gets at least the lowest level.
+      if (l && b == 100) ((volatile int*)A.ctl)[(~A.tag & 1) * 4 + l] = max(me & 7u ? 0 : me & 63u ? 1 : 2, A.csrc != A.cdst ? 1 : 0);
+    }
+    __syncwarp(); if (!ln) { RELEASE(); sts(SM(rready), l + 1); }
+  }
+}
+
+__device__ __forceinline__ void stage_gu(const Args& A, Smem& m, uint32_t sb, int t0, int l, u8* X, uint2 nw) {
+  const int t = opaque(t0); const uint32_t pk = lds(SM(gp) + t * 4);
+  const u8* src = X + X_HM + qo(t); const uint2 v = ldq(src);
+  const int h0 = lds(SM(h0)), it = pk & 0x3fff, slot = (pk >> 14) & 15, gx = (pk >> 18) & 31, wi = t >> 5; const bool sh = t >= 416; bool ring = !sh && (l < 3 || wi >= PK);
+  const u64 pol = sh ? pol_keep() : pol_first();
+  bool act = (int)pk < 0; Item I = {}; uint32_t at = 0; int tag = 0;
+  if (t < 512) {
+    FLAG_WAIT((int)ldf(SM(pready)) <= l, 5);
+    if (act && !ring) item_start(I, sh ? A.sh[l] : A.ex[l] + (size_t)lds(SM(pidx) + (slot & 7) * 4) * EXPERT_BYTES, GUC, it, 0, pol);
+    tag = l * (int)lds(SM(nch)) + wi + 1; at = xplace(l, wi) ? SW + wi - XE : (uint32_t)(tag - 1) % SW;
+  }
+  norm_in(A, sb, t, t - h0, src, v, nw);
+  BSYNC();
+  if (t == TC - 1) sts(SM(hready), l + 1);
+  const bool ring0 = ring;
+  #pragma unroll 1
+  for (int pass = 0;; pass++) {
+    if (ring) FLAG_WAIT((int)ldf(SM(got) + at * 4) < tag, 6);      // (also a warp whose chunk is empty: its "used" must not come before that of the previous chunk)
+    if (act) {
+      if (ring) item_meta_sm(I, sb, at, (t >> 3) & 3, t & 7);
+      const int4 a = run(I, ring, SM(wb) + at * CHB + (t & 24) * 256 + (t & 7) * 16, 4, SM(xs) + gx * (XS * 4), pol);
+      stsf4(SM(part) + (gx * PSTR + ((pk >> 23) & 31)) * 16, item_out(A, sb, I, a, gx, true));
+    } else if (!pass && t >= 512) {
+      const int o = t - 512, b = bid(); const float r = rsqrtf(sum_warps(SM(sw)) * (1.f / D) + 1.0e-6f);
+      if (b < 128 && o < 8) unset(X + X_O + qo(b * 8 + o));
+      if (o == 63) m.rms = r;
+      router_side(A, m, sb, l, X, r);
+    }
+    if (!pass && ring0) { __syncwarp(); if (!(t & 31)) sts2(SM(used) + at * 8, make_uint2(tag, tag)); }      // this warp's chunk has been read, its place may be refilled
+    BSYNC();
+    if (pass || !m.nbad) break;
+    act = act && !sh && m.bad[slot & 7]; ring = false;      // wrong guess: redo those slots with the right expert
+    if (act) item_start(I, A.ex[l] + (size_t)m.idx[slot & 7] * EXPERT_BYTES, GUC, it, 0, pol);
+  }
+  if (t < 32) {      // reduce; even lanes hold gate, odd lanes up
+    const int rn = lds(SM(rn)), i = t >> 1; const float4 y = mul(part_sum18(SM(part) + t * 16), asf(lds(SM(rms)))), u = xlane(y, 1);
+    if (i < rn + (int)lds(SM(sn)) && !(t & 1)) {
+      const int q = i < rn ? unit_of(bid(), i) : 2048 + (int)lds(SM(s0)) + i - rn; const float e = q < 2048 ? asf(lds(SM(ew) + ((q >> 8) & 7) * 4)) : 1.f; const float4 s = silu(y);
+      stq(X + X_MID + qo(q), f2q(make_float4(s.x * u.x * e, s.y * u.y * e, s.z * u.z * e, s.w * u.w * e)));
+    }
+  }
+}
+
+// ------------------------------------------------------------------ k = 3: down + residual
+__device__ __forceinline__ void stage_down(const Args& A, Smem& m, uint32_t sb, int t0, int l, u8* X, First& P) {
+  const int t = opaque(t0);
+  const u8* src = X + X_MID + vo(t); uint4 v = ldv(src); const uint4 v1 = ldv(src + (TC << 7));
+  // 9 slots x 3 quads x 16 threads, then the fourth quad (12 SMs have one)
+  const int h0 = lds(SM(h0)), hn = lds(SM(hn)), N = lds(SM(nch)), bk = t >> 4; const bool hi = bk >= 27; const int slot = hi ? bk - 27 : (uint32_t)bk / 3u, q = hi ? 3 : bk - slot * 3;
+  const int g = (t >> 1) & 7, s0 = (t & 1) * 8, it = (h0 + q) * 8 + g, gx = slot * 8 + g, tag = l * N + N - 6 + (t >> 6) + 1, at = (uint32_t)(tag - 1) % SW; const bool act = q < hn;
+  const u64 pol = slot == 8 ? pol_keep() : pol_first(); const int ex = lds(SM(idx) + (slot & 7) * 4), pos = slot < 8 ? (int)lds(SM(pos) + slot * 4) : 8;
+  const u8* base = (slot < 8 ? A.ex[l] + (size_t)ex * EXPERT_BYTES : A.sh[l]) + GU_BYTES; bool ring = bk < 24;
+  Item I = {}; if (act && !ring) item_start(I, base, DNC, it, s0, pol);
+  #pragma unroll 1
+  for (int u = 0; u < 2; u++) { group_in(sb, SM(xd), t + u * TC, waitv(src, v, A.err)); src += TC << 7; v = v1; }
+  if (l == 3) mla_unset(A);
+  BSYNC();
+  float4 y = make_float4(0.f, 0.f, 0.f, 0.f);
+  if (act) {
+    if (ring) {
+      FLAG_WAIT((int)ldf(SM(got) + at * 4) < tag, 6);
+      if ((int)lds(SM(dsrc) + bk * 4) != ex) { ring = false; item_start(I, base, DNC, it, s0, pol); } else item_meta_sm(I, sb, at, bk & 3, g);      // (the copy was made before a wrong guess was noticed)
+    }
+    const int4 a = run(I, ring, SM(wb) + at * CHB + (bk & 3) * 2048 + g * 16 + s0 * 128, 2, SM(xd) + gx * (XS * 4) + s0 * 16, pol);
+    y = item_out(A, sb, I, a, gx, !s0);
+  }
+  if (t < 384) { __syncwarp(); if (!(t & 31)) sts(SM(used) + at * 8 + ((t >> 5) & 1) * 4, tag); }      // (only when all lanes have read their weights)
+  y = half_sum(y, t & 16);
+  if (act && !(t & 15)) stsf4(SM(part) + (pos * PSTR + q) * 16, y);
+  P = {};
+  if (l < 3) first_start(A, sb, t, l + 1, P);
+  BSYNC();
+  const int pt = t - 544;      // warp 17 has no weights in the first stage of the next layer, so none of its registers wait for loads
+  if (pt >= 0) {
+    if (pt < hn) {
+      const uint2 v = f2q(add(ldsf4(SM(own) + pt * 16), rbf(part_sum<9, 9>(SM(part) + pt * 16))));
+      if (l < 3) { stsf4(SM(nh) + pt * 16, q2f(v)); stq(X + X_HO + qo(h0 + pt), v); } else stq(A.hout + (h0 + pt) * 8, v);
+    }
+    __syncwarp(); if (!pt) { RELEASE(); sts(SM(nready), l + 1); }      // the next layer's experts can be predicted
+  }
+}
+
+// ------------------------------------------------------------------ predicting the experts
+// The experts of a layer are certain only after its attention. To keep DRAM busy meanwhile, the streamers fetch the weights of predicted ones:
+//  - full prediction: the router applied to the hidden state the layer starts from, i.e. without the contribution of its attention;
+//  - early guess: the same with the hidden state after the attention of the layer before, while that one still computes its MoE. Only its best three or six experts
+//    are used, or none: that depends on how good the guess for this layer was in the last token (`trust`, see router_side). A state from outside starts with none.
+// The real router checks the result (router_side); wrong experts are replaced and their outputs computed again.
+// Every SM adds its share of the 64 logits (router x norm weights x its part of the hidden; the common RMS factor does not change the order) to 64-bit integers in L2:
+// AC partial sums, because additions to one line are carried out one after the other. Integer sums do not depend on the order of the additions, so all SMs see the same
+// numbers and choose the same experts. The low byte counts the contributions.
+__device__ __forceinline__ void red_add(u8* p, long long v) { asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory"); }
+__device__ __forceinline__ long long ldacc(const u8* p) { long long v; asm volatile("ld.relaxed.gpu.global.b64 %0, [%1];" : "=l"(v) : "l"(p)); return v; }
+__device__ __forceinline__ long long fix64(float x) { return ((long long)__float2ll_rn(fminf(fmaxf(x, -4.e6f), 4.e6f) * 16777216.f) << 8) + 1; }
+__device__ __forceinline__ int early_n(int lev) { return lev == 2 ? UE : lev == 1 ? 3 : 0; }      // slots filled by the early guess
+// this SM's share: hidden quads q0 .. q0 + nq, whose values are in shared memory (or, for layer 0, in the input)
+__device__ __forceinline__ void guess_send(const Args& A, Smem& m, uint32_t sb, bool erl, int l, int q0, int nq) {      // erl: the early guess
+  const int b = bid(), ln = tid() & 31; uint2 w[4][2], hq[4] = {};
+  #pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const uint2* p = (const uint2*)A.rm[l] + (q0 + min(j, nq - 1)) * 64 + ln; w[j][0] = ld8(p, pol_last()); w[j][1] = ld8(p + 32, pol_last());
+    if (!l) hq[j] = ldc8(A.hin + (q0 + min(j, nq - 1)) * 8);
+  }
+  if (l) { const uint32_t f = erl ? SM(hready) : SM(nready); FLAG_WAIT((int)ldf(f) < l, 7); }
+  float s0 = 0.f, s1 = 0.f; const uint32_t hp = erl ? SM(own) : SM(nh);
+  #pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const float4 h = l ? ldsf4(hp + j * 16) : q2f(hq[j]);
+    const float d0 = dot(h, q2f(w[j][0])), d1 = dot(h, q2f(w[j][1]));
+    if (j < nq) { s0 += d0; s1 += d1; }
+  }
+  u8* p = A.xb + l * XBYTES + (erl ? X_ACE : X_ACC) + (b % AC) * 4096 + ((ln >> 4) << 10) + (ln & 15) * 8;       // expert ln + 32 lies two lines further
+  red_add(p, fix64(s0)); red_add(p + 2048, fix64(s1));
+}
+// wait until all SMs have contributed, take the best experts
+__device__ __forceinline__ void guess_read(const Args& A, Smem& m, uint32_t sb, bool erl, int l) {
+  const int ln = tid() & 31; const u8* acc = A.xb + l * XBYTES + (erl ? X_ACE : X_ACC) + ((ln >> 4) << 10) + (ln & 15) * 8; const bool late = !erl && l;
+  long long g0 = 0, g1 = 0;
+  #pragma unroll 1
+  for (int n = 0; ; n++) {
+    if ((g0 & 255) != NB || (g1 & 255) != NB) {
+      long long v[AC][2];
+      #pragma unroll
+      for (int c = 0; c < AC; c++) { v[c][0] = ldacc(acc + c * 4096); v[c][1] = ldacc(acc + c * 4096 + 2048); }
+      g0 = v[0][0]; g1 = v[0][1];
+      #pragma unroll
+      for (int c = 1; c < AC; c++) { g0 += v[c][0]; g1 += v[c][1]; }
+    }
+    if (__all_sync(0xffffffffu, (g0 & 255) == NB && (g1 & 255) == NB)) break;
+    if (n > SPIN_LIMIT) { if (!*(volatile int*)A.err) *(volatile int*)A.err = 14 + 100 * l + 1000 * erl; break; }
+  }
+  // unsigned integers in the order of the logits, the number of the expert in the low bits: all different
+  uint32_t k0 = ((order_of((float)(g0 >> 8)) >> 2) & ~63u) | ln, k1 = ((order_of((float)(g1 >> 8)) >> 2) & ~63u) | (ln + 32);
+  int slot = 0, nr = erl ? UE : 8;
+  if (erl) FLAG_WAIT((int)ldf(SM(rready)) < l, 25);        // the running layer compares its own early guess (eidx) with the real router: only then it may be overwritten
+  if (late) {       // slots 0 .. slot - 1 stay with the early guess, the best of the others fill the rest. Should an early expert have dropped out, one expert finds no slot: router_side repairs that
+    FLAG_WAIT((int)ldf(SM(eready)) <= l, 24);
+    slot = early_n(lds(SM(trust[l]))); nr = 8 - slot;
+    #pragma unroll 1
+    for (int j = 0; j < slot; j++) { const int e = lds(SM(pidx) + j * 4); if (e == ln) k0 = 0; if (e == ln + 32) k1 = 0; }
+  }
+  int n0 = k0 ? 0 : 8, n1 = k1 ? 0 : 8;      // rounds a key has survived: the rank of the winners
+  #pragma unroll 1
+  for (int r = 0; r < nr; r++) {
+    const uint32_t kk = redux_max(max(k0, k1));
+    if (k0 == kk) k0 = 0; if (k1 == kk) k1 = 0; n0 += k0 != 0; n1 += k1 != 0;
+  }
+  #pragma unroll 1
+  for (int h = 0; h < 2; h++, n0 = n1) if (n0 < nr) { sts(SM(pidx) + (slot + n0) * 4, ln + h * 32); if (erl) sts(SM(eidx) + n0 * 4, ln + h * 32); }
+  __syncwarp();
+  if (ln == 0) { RELEASE(); if (!late) m.eready = l + 1; if (!erl) m.pready = l + 1; }
+}
+
+// ------------------------------------------------------------------ streamers: DRAM -> registers -> shared memory
+// Warps 18-23 bring the expert weights, taking turns: every SM fetches exactly the weights its own GEMVs read, in the order of their use: gate|up chunks, the fourth
+// hidden quad of the 12 SMs that have one, down by expert. They run ahead into the next layer as soon as its first experts are known. A chunk waits in the registers of
+// its streamer until its place in the ring is free. The requests in flight are limited, per SM (FL chunks) and per lane (WN): fewer leave bandwidth unused, more only
+// slow everything else down.
+// Some chunks only go as far as L2 ("parked"), where the GEMVs read them: the first ones of the MLA layer, because the scan of the latent cache occupies the ring, those with
+// the fourth hidden quads, and the "L chunks", fetched ahead of the experts of the MLA layer: the cache rows this SM scans, first the rope keys, then the latents (the SMs
+// of the different head groups scan the same rows and share the work).
+__device__ __forceinline__ int l_cache(const Args& A, const Share& s) { return A.L >= LCH_MIN ? (s.nr + 63) / 64 + (s.nr + 7) / 8 : 0; }
+__device__ __forceinline__ int l_count(const Args& A, int b) { const Share s = mla_share(A, b); const int G = 4 >> s.two; return (l_cache(A, s) - s.g0 + G - 1) / G; }
+__device__ __forceinline__ const u8* l_chunk(const Args& A, int b, int j) {
+  const Share s = mla_share(A, b); const int G = 4 >> s.two, i = j * G + s.g0, nk = (s.nr + 63) / 64;
+  if (i < nk) return (const u8*)A.ksrc + (size_t)max(0, min(s.r0 + i * 64, min(s.r0 + s.nr, A.L) - 64)) * 128;
+  return (const u8*)A.csrc + (size_t)max(0, min(s.r0 + (i - nk) * 8, min(s.r0 + s.nr, A.L) - 8)) * 1024;
+}
+__device__ __forceinline__ uint32_t ld4(const u8* p, u64 pol) { uint32_t v; asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(pol)); return v; }
+// p, but not before w has arrived: an address dependency through a zero the compiler does not know (with a literal 0 the assembler would remove it, and with it the limit
+// on the requests in flight)
+__device__ __forceinline__ const u8* after(const u8* p, uint32_t w, uint32_t zero) { const u64 a = (u64)p; return (const u8*)((a & 0xffffffff00000000ull) | ((uint32_t)a | (w & zero))); }
+// all lanes have their data (v depends on it): the chunk no longer counts as in flight
+__device__ __forceinline__ void arrived(Smem& m, uint32_t sb, uint32_t v) {
+  const int ln = tid() & 31;
+  m.sink[ln] = v; __syncwarp(); if (ln == 0) asm volatile("red.relaxed.cta.shared.add.u32 [%0], 1;" :: "r"(SM(arr)) : "memory");
+}
+// A chunk goes to L2: lanes 8 u .. 8 u + 7 the 2 KB at their p, in four groups of lines; a group is requested when a sample of the one before (a line per 2 KB) has arrived.
+__device__ __forceinline__ void to_l2(Smem& m, uint32_t sb, const u8* p, u64 pol, uint32_t zero) {
+  const int ln = tid() & 31; uint32_t v[4];
+  #pragma unroll
+  for (int x = 0; x < 4; x++) {
+    const u8* const q = p + (ln & 7) * 128, *const a = (x ? after(q, v[(x - 1) & 3], zero) : q) + (x >> 1) * 1024; v[x] = 0;
+    if ((ln >> 2 & 1) == (x & 1)) pf_l2(a);
+    if ((ln & 7) == (x & 1) * 4 + 3) v[x] = ld4(a, pol);
+  }
+  arrived(m, sb, v[0] ^ v[1] ^ v[2] ^ v[3]);
+}
+__device__ __forceinline__ void streamers(const Args& A, Smem& m, uint32_t sb) {
+  // A chunk on its way occupies 68 of the 80 registers. Nothing else may stay in registers meanwhile (a spilled weight would hold up all requests behind it), so whatever
+  // can be read or computed again is not kept: %tid, %ctaid and shared memory are read where they are needed.
+#define LE m.le[(tid() - TC) >> 5]               // the chunk this warp works on: layer * 256 + chunk
+  { const int t = tid() - TC; if (!(t & 31)) m.le[t >> 5] = t >> 5; __syncwarp(); }
+  #pragma unroll 1
+  while (true) {
+    const int le = LE, l = le >> 8, e = le & 255;
+    if (l > 3) break;
+    const int b = bid(), ln = tid() & 31, u = ln >> 3, i8 = ln & 7;             // lanes 8 u .. 8 u + 7 fetch block u of the chunk: 2 KB = 8 items
+    const int d0 = lds(SM(h0)), N = lds(SM(nch)), nF = N - GCH - 6, fl = FL + (nF ? 1 : 0);
+    const int q = l * N + e, j = e - GCH - nF, lev = l ? (int)lds(SM(trust[l])) : 2; const bool gu = e < GCH;      // j: number of the down chunk
+    // Predictions on the side. Chunks before ec need only the early guess, the streamer of chunk pw reads the full prediction. (Layer 0 has only the full one, sent at the start.)
+    const int ec = lev == 2 ? EC : lev == 1 ? EC1 : 0, pw = lev == 2 ? PW2 : lev == 1 ? PW : PS + 1;
+    if (e == 0 || (l && e == pw)) guess_read(A, m, sb, l && e == 0, l);
+    const bool ge = l < 3 && e == GS;
+    if (ge || (l && e == PS)) guess_send(A, m, sb, ge, l + ge, d0, (int)lds(SM(hn)));      // (before any other wait: the other streamers may need it to get on)
+    // The L chunks are shared out to the streamers of chunks 1, 2, 3, 5 of the MLA layer, in front of their own chunks.
+    const int nL = l == 3 ? lds(SM(nlc)) : 0; int jl = (uint32_t)e < 6 && e != 0 && e != 4 ? (e < 4 ? e - 1 : 3) : nL;
+    const bool park = (gu && l == 3 && e < PK) || (!gu && j < 0); const u8 *p, *pm = nullptr;
+    #pragma unroll 1
+    while (true) {
+      const bool lc = jl < nL;
+      { const int s = lc ? q - e + jl : q + nL; if (s >= fl) FLAG_WAIT((int)ldf(SM(arr)) < s + 1 - fl, 22); }      // s: how many chunks have been requested before this one
+      if (lc) p = l_chunk(A, b, jl) + u * 2048;
+      else {
+        int sl, bl; bool has = true;             // slot, block within the tensor; has: the last gate|up chunk may be incomplete
+        if (gu) { const int bB = lds(SM(b1)), n = lds(SM(nb)), i = e * 4 + u, g = i < UA * 36 / 8 ? (b + NB * (i / 9)) * 9 + i % 9 : bB + i - UA * 36 / 8; sl = g / (GUC * 4); bl = g - sl * (GUC * 4); has = i < n; }
+        else if (j < 0) { sl = (e - GCH) * 4 + u; bl = d0 + 3; }
+        else { const int i = j * 4 + u; sl = i / 3; bl = d0 + i - sl * 3; }
+        const uint32_t flag = gu && e < ec ? SM(eready) : SM(pready);
+        FLAG_WAIT((int)ldf(flag) <= l, 23);
+        const int ex = (int)ldf(SM(rready)) > l ? (int)lds(SM(idx) + (sl & 7) * 4) : (int)lds(SM(pidx) + (sl & 7) * 4);      // the real choice as soon as it is known
+        if (j >= 0 && !i8) m.dsrc[j * 4 + u] = ex;
+        const u8* t0 = A.ex[l] + (size_t)ex * EXPERT_BYTES + (gu ? 0 : GU_BYTES); const int nch = gu ? GUC : DNC;
+        p = has ? t0 + (size_t)bl * 2048 : A.k1[0] + u * 2048;
+        pm = has ? t0 + nch * CHB + bl * 64 + i8 * 8 : p;                       // scales and zero points
+        if (!park) break;
+        if (!i8) pf_l2(pm);
+      }
+      to_l2(m, sb, p, lc ? pol_keep() : pol_first(), A.zero);
+      if (!lc) break;
+      jl += 4;
+    }
+    if (!park) {
+      uint4 w[16]; const uint2 sz = ld8_first(pm); uint32_t a = sz.y;
+      #pragma unroll
+      for (int x = 0; x < 16; x++) w[x] = ld16((x >= WN ? after(p + i8 * 16, w[(x - WN) & 15].w, A.zero) : p + i8 * 16) + x * 128, pol_first());
+      #pragma unroll
+      for (int x = 0; x < 16; x++) a ^= w[x].w;
+      arrived(m, sb, a);
+      {   // Until the place is free, and the scan of the MLA layer no longer needs the memory. The two extra places overlap with the inputs of down: free once the layer before is finished.
+        const int c = LE, l = c >> 8, wi = (tid() - TC) >> 5; const bool xpl = xplace(l, c & 255);
+        const uint32_t a0 = xpl ? SM(nready) : SM(used) + wi * 8, a1 = xpl ? a0 : a0 + 4; const int v = xpl ? l : (int)lds(SM(got) + wi * 4);
+        FLAG_WAIT(min((int)ldf(a0), (int)ldf(a1)) < v || (l == 3 && !ldf(SM(scanned))), 12);
+      }
+      const int c = LE, l = c >> 8, e = c & 255, t = tid() - TC, ln = t & 31, i8 = ln & 7, u = ln >> 3, pl = xplace(l, e) ? SW + e - XE : t >> 5;
+      const uint32_t d = SM(wb) + pl * CHB + u * 2048 + i8 * 16;
+      #pragma unroll
+      for (int x = 0; x < 16; x++) sts4(d + x * 128, w[x]);
+      sts2(SM(wm) + (pl * 4 + u) * 64 + i8 * 8, sz);
+      __syncwarp();
+      const int n = l * lds(SM(nch)) + e + 1;
+      if (ln == 0) { RELEASE(); m.got[pl] = n; }
+    }
+    const int t = tid() - TC; if (!(t & 31)) { const int N = lds(SM(nch)), c = LE, e = (c & 255) + SW; LE = e >= N ? (c & ~255) + 256 + e - N : c + SW; }
+    __syncwarp();
+  }
+}
+
+// ------------------------------------------------------------------ the kernel: 4 layers x 4 stages, every stage = gather the input from all SMs, one GEMV, reduce, publish
+__global__ void kimi_decode_step(const Args A) {
+  extern __shared__ __align__(128) uint8_t smem_raw[];
+  Smem& m = *(Smem*)smem_raw; const uint32_t sb = opaque((int)__cvta_generic_to_shared(smem_raw)); const int t = tid(), b = bid(), h0 = hq0(b), hn = hq0(b + 1) - h0;
+  if (t == 0) {
+    m.hready = m.nready = m.pready = m.rready = m.eready = m.scanned = m.arr = 0; m.sw[18] = m.sw[19] = m.bsum[18] = m.bsum[19] = 0.f;
+    m.h0 = h0; m.hn = hn; m.ka[0] = b * 4096 / NB; m.ka[1] = (b + 1) * 4096 / NB - m.ka[0]; m.ma[0] = b * 1680 / NB; m.ma[1] = (b + 1) * 1680 / NB - m.ma[0];
+    m.rn = rq0(b + 1) - rq0(b); m.s0 = sq0(b); m.sn = sq0(b + 1) - m.s0; m.nch = GCH + (hn > 3 ? 2 : 0) + 6;
+    m.b1 = (uq0(b) * 36) >> 3; m.nb = UA * 36 / 8 + ((uq0(b + 1) * 36 + 7) >> 3) - m.b1; m.nlc = l_count(A, b);
+  }
+  if (t < SW + 2) { m.got[t] = 0; m.used[t][0] = m.used[t][1] = 0; }
+  if (t < 4) m.trust[t] = A.csrc != A.cdst ? 0 : A.ctl[(A.tag & 1) * 4 + t];
+  if (t >= TC) {      // what has to be under way as early as possible. The code runs cold here (some 15 clocks per instruction), so there must not be much in front of it
+    const int wi = (t - TC) >> 5, ln = t & 31;
+    if (wi == 0) guess_send(A, m, sb, false, 0, h0, hn);
+    if (wi == SW - 1 && ln < hn) stq(A.xb + 3 * XBYTES + X_HO + qo(h0 + ln), f2q(q2f(ldc8(A.hin + (h0 + ln) * 8))));      // the input takes the way of every later hidden state
+  }
+  if (t < 64 * (NK0 - KE)) pf_l2(k_chunk(A, b, KE + (t >> 6)) + (t & 63) * 128);
+  __syncthreads();
+  if (t >= TC) { streamers(A, m, sb); return; }
+  if (b == 0 && t == 0) { long long g; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(g)); ((long long*)(A.ctl + 8))[A.tag & 63] = g; }      // start times of the last 64 tokens, for _prepare()
+  sts(SM(gp) + t * 4, gu_pack(t));
+  uint2 nw = ldc8((const uint2*)A.anorm[0] + t);
+  First P = {}; first_start(A, sb, t, 0, P);
+  #pragma unroll 1
+  for (int l = 0; l < 4; l++) {
+    u8* X = A.xb + l * XBYTES;
+    stage_qkv(A, m, sb, t, l, X, nw, P);
+    nw = ldc8((const uint2*)A.mnorm[l] + t);      // norm weights are fetched one stage ahead (dense arrays that all SMs read at once take their time)
+    stage_o(A, m, sb, t, l, X);
+    stage_gu(A, m, sb, t, l, X, nw);
+    if (l < 3) nw = ldc8((const uint2*)A.anorm[l + 1] + t);
+    stage_down(A, m, sb, t, l, X, P);
+  }
+  if (t < 64 * KE) pf_l2(k_chunk(A, bid(), t >> 6) + (t & 63) * 128);      // for the next [REDACTED credential assignment] has nothing else to do until its first experts are known
+}
+
+// ------------------------------------------------------------------ host side
+static std::deque<Args> g_args;                         // one entry per model
+
+// p: the addresses of the model's tensors, in the order of the assignments below. slot < 0: a new entry, otherwise the addresses of an existing one change.
+int kimi_create(const int64_t* p, int n, int slot, uint32_t sbase) {
+  int nsm = 0, mem = 0, dev = 0;
+  cudaGetDevice(&dev);
+  cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
+  cudaDeviceGetAttribute(&mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+  if (nsm < NB || mem < (int)sizeof(Smem)) return -1;   // the blocks wait for each other, so all of them have to run at the same time: one per SM
+  int* err = nullptr;                                   // in host memory: step() looks at it without waiting for the GPU
+  if (slot >= 0) err = g_args[slot].err;
+  else if (cudaMallocHost(&err, sizeof(int)) != cudaSuccess) return -2;
+  if (slot < 0) { slot = (int)g_args.size(); g_args.emplace_back(); }
+  *err = 0;
+  Args& A = g_args[slot];
+  memset(&A, 0, sizeof(A)); A.err = err; A.sbase = sbase;
+  int k = 0;
+  for (auto& x : A.k1) x = (const u8*)p[k++];
+  for (auto& x : A.ko) x = (const u8*)p[k++];
+  A.mbk = (const u8*)p[k++]; A.mbv = (const u8*)p[k++];
+  for (auto& x : A.sh) x = (const u8*)p[k++];
+  for (auto& x : A.ex) x = (const u8*)p[k++];
+  A.bs = (const uint16_t*)p[k++]; A.bz = (const uint16_t*)p[k++];
+  for (auto& x : A.anorm) x = (const uint16_t*)p[k++];
+  for (auto& x : A.mnorm) x = (const uint16_t*)p[k++];
+  for (auto& x : A.router) x = (const uint16_t*)p[k++];
+  for (auto& x : A.rm) x = (const uint16_t*)p[k++];
+  for (auto& x : A.beta) x = (const uint16_t*)p[k++];
+  for (auto& x : A.conv) x = (const uint16_t*)p[k++];
+  A.invf = (const float*)p[k++];
+  A.xb = (u8*)p[k++]; A.zpart = (uint16_t*)p[k++]; A.zlog = (float*)p[k++]; A.ctl = (int*)p[k++];
+  if (k != n || cudaFuncSetAttribute(kimi_decode_step, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(Smem)) != cudaSuccess) return -3;
+  if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, (size_t)PLIM << 20) != cudaSuccess) cudaGetLastError();      // refused: the results are the same, more of the resident data gets displaced
+  cudaCtxResetPersistingL2Cache();                      // nothing that an earlier place or another model has pinned may stay pinned
+  return slot;
+}
+
+// p: addresses of the input, the output, the recurrent states and the latent cache; L: rows in the cache; tag: number of the token
+int kimi_step(int handle, const int64_t* p, int n, int L, unsigned tag, int64_t stream) {
+  Args A = g_args[handle];
+  if (*(volatile int*)A.err) return -*(volatile int*)A.err;      // an earlier token gave up waiting
+  int k = 0;
+  A.hin = (const u8*)p[k++]; A.hout = (u8*)p[k++];
+  for (int i = 0; i < 3; i++) {
+    A.S[i] = (const float*)p[k++]; A.So[i] = (float*)p[k++];
+    for (int j = 0; j < 3; j++) A.cst[i][j] = (u8*)p[k++];
+  }
+  A.csrc = (const uint16_t*)p[k++]; A.ksrc = (const uint16_t*)p[k++]; A.cdst = (uint16_t*)p[k++]; A.kdst = (uint16_t*)p[k++];
+  if (k != n) return -1;
+  A.L = L; A.tag = tag;
+  static const float* used = nullptr;                   // S of the last token of this process: another one now -> the old one must not stay pinned in L2
+  if (A.So[0] != used) { cudaCtxResetPersistingL2Cache(); used = A.So[0]; }
+  cudaLaunchConfig_t c = {};
+  c.gridDim = dim3(NB); c.blockDim = dim3(TC + HT); c.dynamicSmemBytes = sizeof(Smem); c.stream = (cudaStream_t)stream;
+  return (int)cudaLaunchKernelEx(&c, kimi_decode_step, A);
+}
+
+int kimi_error(int handle) { return *(volatile int*)g_args[handle].err; }
+"""
+
+_CPP_SRC = r"""
+#include <cstdint>
+#include <vector>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+#include <c10/cuda/CUDAStream.h>
+int kimi_create(const int64_t* p, int n, int slot, uint32_t sbase);
+int kimi_step(int handle, const int64_t* p, int n, int L, unsigned tag, int64_t stream);
+int kimi_error(int handle);
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("create", [](const std::vector<int64_t>& v, int slot, uint32_t sbase) { return kimi_create(v.data(), (int)v.size(), slot, sbase); });
+  m.def("error", &kimi_error);
+  m.def("step", [](int h, const std::vector<int64_t>& v, int L, unsigned tag) {
+    return kimi_step(h, v.data(), (int)v.size(), L, tag, (int64_t)c10::cuda::getCurrentCUDAStream().stream()); });
+}
+"""
+
+_C = load_inline(
+    name="kimi_decode_step",
+    cpp_sources=[_CPP_SRC],
+    cuda_sources=[_CUDA_SRC],
+    extra_cuda_cflags=["-O3", "-std=c++17", "-arch=sm_120", "-maxrregcount=80", "-prec-div=false", "-prec-sqrt=false",
+                       f"-DNB={NB}", f"-DNK0={NK0}"],
+    no_implicit_headers=True,
+)
+
+
+# --------------------------------------------------------------------------- #
+# parameter containers (names and shapes of reference.py)
+# --------------------------------------------------------------------------- #
+class QuantLinear(nn.Module):
+    def __init__(self, in_f, out_f, group=GROUP):
+        super().__init__()
+        ng = in_f // group
+        self.register_buffer("w_q", torch.zeros(in_f // 2, out_f, dtype=torch.uint8))
+        self.register_buffer("scales", torch.zeros(ng, out_f, dtype=torch.bfloat16))
+        self.register_buffer("zeros", torch.zeros(ng, out_f, dtype=torch.bfloat16))
+
+
+class QuantExperts(nn.Module):
+    def __init__(self, n, in_f, out_f, group=GROUP):
+        super().__init__()
+        ng = in_f // group
+        self.register_buffer("w_q", torch.zeros(n, in_f // 2, out_f, dtype=torch.uint8))
+        self.register_buffer("scales", torch.zeros(n, ng, out_f, dtype=torch.bfloat16))
+        self.register_buffer("zeros", torch.zeros(n, ng, out_f, dtype=torch.bfloat16))
+
+
+class KDA(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        C, d = cfg.kda_heads * cfg.kda_head_dim, cfg.hidden
+        self.q_proj, self.k_proj = QuantLinear(d, C), QuantLinear(d, C)
+        self.v_proj, self.g_proj = QuantLinear(d, C), QuantLinear(d, C)
+        self.beta_proj = nn.Linear(d, cfg.kda_heads, bias=False, dtype=cfg.dtype)
+        self.conv_w = nn.Parameter(torch.zeros(3, C, cfg.short_conv, dtype=cfg.dtype))
+        self.o_proj = QuantLinear(C, d)
+
+
+class MLA(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        H, d = cfg.mla_heads, cfg.hidden
+        self.q_proj = QuantLinear(d, H * (cfg.qk_nope + cfg.qk_rope))
+        self.kv_a = QuantLinear(d, cfg.kv_lora + cfg.qk_rope)
+        self.kv_b = QuantLinear(cfg.kv_lora, H * (cfg.qk_nope + cfg.v_head))
+        self.o_proj = QuantLinear(H * cfg.v_head, d)
+
+
+class MoE(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        d, i, E, s = cfg.hidden, cfg.moe_inter, cfg.n_experts, cfg.n_shared
+        self.router = nn.Linear(d, E, bias=False, dtype=cfg.dtype)
+        self.gate, self.up, self.down = QuantExperts(E, d, i), QuantExperts(E, d, i), QuantExperts(E, i, d)
+        self.s_gate, self.s_up, self.s_down = QuantExperts(s, d, i), QuantExperts(s, d, i), QuantExperts(s, i, d)
+
+
+class Block(nn.Module):
+    def __init__(self, cfg, kind):
+        super().__init__()
+        self.kind = kind
+        self.attn_norm = nn.Parameter(torch.ones(cfg.hidden, dtype=cfg.dtype))
+        self.moe_norm = nn.Parameter(torch.ones(cfg.hidden, dtype=cfg.dtype))
+        self.attn = KDA(cfg) if kind == "K" else MLA(cfg)
+        self.moe = MoE(cfg)
+
+
+# --------------------------------------------------------------------------- #
+# another layout for the int4 weights, still 4 bits each: (in//2, out) -> items of 4 outputs x 128 inputs (see "fused int4 GEMV" above)
+# --------------------------------------------------------------------------- #
+def _word(b):
+    """Last axis: 4 outputs, byte = even input | odd input << 4 -> the 4 bytes of a weight word, laid out for dp2a (see mac8)."""
+    lo, hi = b & 0xF, b >> 4
+    return torch.stack([lo[..., 0] | (lo[..., 2] << 4), hi[..., 0] | (hi[..., 2] << 4),
+                        lo[..., 1] | (lo[..., 3] << 4), hi[..., 1] | (hi[..., 3] << 4)], -1)
+
+
+def _exponent_base(linears):
+    """Scales are stored in 12 bits: 7 of mantissa, 5 of exponent above a common base. That is exact down to 2**-31 of the largest scale; smaller ones become 2**-31 of it."""
+    bits = [m.scales.view(torch.int16).to(torch.int32) for m in linears]
+    if min(int(b.min()) for b in bits) < 0:
+        raise ValueError("scales must not be negative")
+    return max(max(int(b.max()) for b in bits) // 128 - 31, 0)
+
+
+def _items(w, s, z, base):
+    """w (in//2, out) u8, s and z (in//128, out) bf16 -> by [quad, group]: weights (., 16, 16) and four 16-bit fields (., 4): zero point << 12 | scale"""
+    G, out = s.shape
+    Q = out // 4
+    zi = z.float().round().int()
+    if not (torch.equal(zi.float(), z.float()) and int(zi.min()) >= 0 and int(zi.max()) <= 15):
+        raise ValueError("zero points must be integers in [0, 15]")
+    wi = _word(w.view(G, 16, 4, Q, 4).permute(3, 0, 1, 2, 4)).reshape(Q, G, 16, 16)
+    si = (s.contiguous().view(torch.int16).to(torch.int32) - base * 128).clamp_(0, 4095)
+    return wi, (zi << 12 | si).to(torch.uint16).view(G, Q, 4).permute(1, 0, 2)
+
+
+def _chunks(wi, mi):
+    """Items in the order of their use -> chunks: all weights in blocks of 8 items, then all fields."""
+    wi, mi = wi.reshape(-1, 16, 16), mi.reshape(-1, 4)
+    pad = -wi.shape[0] % 32
+    if pad:
+        wi = torch.cat([wi, wi.new_zeros(pad, 16, 16)])
+        mi = torch.cat([mi, mi.new_zeros(pad, 4)])
+    return torch.cat([wi.view(-1, 8, 16, 16).permute(0, 2, 1, 3).reshape(-1), mi.contiguous().view(torch.uint8).reshape(-1)])
+
+
+def _pack(base, *linears):
+    """Several projections of the same input as one tensor, their outputs one after the other."""
+    return _chunks(*(torch.cat(p) for p in zip(*(_items(m.w_q, m.scales, m.zeros, base) for m in linears))))
+
+
+def _pack_expert(base, gate, up, down, e):
+    g, u, d = (_items(m.w_q[e], m.scales[e], m.zeros[e], base) for m in (gate, up, down))
+    return torch.cat([_chunks(*(torch.stack(p, 1) for p in zip(g, u))), _chunks(*d)])      # [quad][gate | up][group], then down
+
+
+def _pack_absorb(kv_b, H=32):
+    """The key half of kv_b, transposed: by head and group of latent channels, 32 quads of latent channels x 128 key channels."""
+    w = kv_b.w_q.view(256, H, 256)[:, :, :128]                             # (c//2, h, d)
+    full = torch.stack([w & 0xF, w >> 4], 1).reshape(512, H, 128)          # (c, h, d)
+    b = full[:, :, 0::2] | (full[:, :, 1::2] << 4)                         # (c, h, d//2)
+    b = b.permute(1, 0, 2).reshape(H, 4, 32, 4, 16, 4)                     # head, group, quad, channel, step, input pair
+    return _word(b.permute(0, 1, 2, 4, 5, 3)).reshape(-1)
+
+
+def _k_last(w):
+    """Moves the K chunks of layer 0's q|k|v|g (chunks 1 .. NK0 of every SM's share, see k_chunk) to the end of the weights."""
+    n = 4096 * 18 // 32
+    k = [(b * 4096 // NB * 18) // 32 + j for b in range(NB) for j in range(1, NK0 + 1)]
+    order = torch.tensor(sorted(set(range(n)) - set(k)) + k, device=w.device)
+    return torch.cat([w[:n * 8192].view(n, 8192)[order].view(-1), w[n * 8192:]])
+
+
+class Model(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        want = dict(hidden=2304, kda_heads=32, kda_head_dim=128, short_conv=4, mla_heads=32, kv_lora=512, qk_nope=128,
+                    qk_rope=64, v_head=128, n_experts=64, n_active=8, n_shared=1, moe_inter=1024, group=128,
+                    pattern=("K", "K", "K", "M"), rope_theta=10000.0, routed_scaling=2.446)
+        for k, v in want.items():
+            if getattr(cfg, k) != v:
+                raise ValueError(f"kernel is specialised for {k}={v}, got {getattr(cfg, k)}")
+        self.blocks = nn.ModuleList(Block(cfg, k) for k in cfg.pattern)
+        self._handle = None                                                # of the kernel arguments; None: the weights still have to be packed
+        self._slot = None
+        self._epoch = 0
+        self.register_load_state_dict_post_hook(lambda mod, _: setattr(mod, "_handle", None))
+
+    def _apply(self, fn, recurse=True):
+        self._handle = None
+        return super()._apply(fn, recurse)
+
+    @torch.no_grad()
+    def _prepare(self, rows):
+        """Before the first [REDACTED credential assignment] the weights, allocate the buffers, choose their places in memory."""
+        B = self.blocks
+        dev = B[0].attn_norm.device
+        K, M = [B[i].attn for i in range(3)], B[3].attn
+        base = _exponent_base([m for m in self.modules() if isinstance(m, (QuantLinear, QuantExperts))])
+        # q|k|v|g and q|kv_a, o_proj, kv_b (only its value half in this layout), experts
+        k1 = [_pack(base, a.q_proj, a.k_proj, a.v_proj, a.g_proj) for a in K] + [_pack(base, M.q_proj, M.kv_a)]
+        k1[0] = _k_last(k1[0])
+        ko = [_pack(base, b.attn.o_proj) for b in B]
+        v = (torch.arange(32, device=dev)[:, None] * 256 + 128 + torch.arange(128, device=dev)).view(-1)
+        kvb = [_pack_absorb(M.kv_b), _chunks(*_items(M.kv_b.w_q[:, v], M.kv_b.scales[:, v], M.kv_b.zeros[:, v], base))]
+        shared = [_pack_expert(base, b.moe.s_gate, b.moe.s_up, b.moe.s_down, 0) for b in B]
+        experts = [torch.stack([_pack_expert(base, b.moe.gate, b.moe.up, b.moe.down, e) for e in range(64)]) for b in B]
+        predict = [(b.moe.router.weight.float() * b.moe_norm.float()).to(torch.bfloat16).view(64, 576, 4).transpose(0, 1) for b in B]
+        inv = 1.0 / (self.cfg.rope_theta ** (torch.arange(0, 64, 2, device=dev, dtype=torch.float32) / 64))
+        # exchange buffers: 0xFFFF = "not written yet", but the sums of the predictions (X_ACC, X_ACE) start at zero
+        xb = torch.full((4, 256, 8, 128), 0xFF, dtype=torch.uint8, device=dev)
+        xb[:, 152:184, 1:3] = 0
+        zpart = torch.full((NB * 16384,), 0xFF, dtype=torch.uint8, device=dev)
+        zlog = torch.full((32 * 256,), -1, dtype=torch.int32, device=dev)
+        self._ctl = torch.zeros(8 + 2 * 64, dtype=torch.int32, device=dev)
+        # what stays in L2 from token to token, in the order of kimi_create(); the experts come after the first `ne` tensors
+        resident = [*k1, *ko, *kvb, *shared, M.kv_b.scales, M.kv_b.zeros, *(b.attn_norm for b in B), *(b.moe_norm for b in B), *(b.moe.router.weight for b in B), *predict,
+                    *(a.beta_proj.weight for a in K), *(a.conv_w for a in K), inv, xb, zpart]
+        ne = len(k1) + len(ko) + len(kvb) + len(shared)
+        shapes = [(x.dtype, x.shape) for x in resident]
+        del k1, ko, kvb, shared, predict, xb, zpart
+        self._mem, master, off, self._experts = self._allocate(resident, experts)
+        size = master.numel()
+        self._span = (size + PAGE - 1) // PAGE
+
+        def place(page):
+            """Put the resident data at a page of the window, set up the kernel arguments for it."""
+            w = self._mem[page * PAGE:][:size].copy_(master)
+            x = [w[o:o + d.itemsize * sh.numel()].view(d).view(sh) for o, (d, sh) in zip(off, shapes)]
+            slot = _C.create([t.data_ptr() for t in (*x[:ne], *self._experts, *x[ne:], zlog, self._ctl)], -1 if self._slot is None else self._slot, base << 23)
+            if slot < 0:
+                raise RuntimeError(f"no GPU with {NB} SMs and 100 KB of shared memory per block" if slot == -1 else f"setting up the kernel failed ({slot})")
+            self._slot, self._zlog = slot, zlog
+
+        def place_state(i, page):
+            """Put a set of state buffers (S0, S1, S2, latent rows, rope rows) at a page of the window outside of the weights."""
+            w = self._mem[page * PAGE:][:SET_PAGES * PAGE].zero_()
+            S, r = w[:3 * PAGE].view(torch.float32).view(3, 32, 128, 128), w[3 * PAGE:].view(torch.bfloat16)
+            self._sets[i] = [*S, r[RES_ROWS * 64:][:RES_ROWS * 512].view(-1, 512), r[:RES_ROWS * 64].view(-1, 64)]
+            self._sptr[i] = [x.data_ptr() for x in self._sets[i]]
+
+        self._sets, self._sptr, self._leases, self._last = [None] * SETS, [None] * SETS, [[] for _ in range(SETS)], 0
+        self._search(place, place_state, min(rows, RES_ROWS - 1))
+        self._handle = self._slot
+
+    @staticmethod
+    def _allocate(resident, experts):
+        """One allocation: a window in which the resident data and the state buffers find their places later, then the experts. Consumes the lists; the resident data come back as one block."""
+        off, size = [], 0
+        for x in resident:
+            off.append(size)
+            size += (x.nbytes + 255) // 256 * 256
+        master = torch.empty(size, dtype=torch.uint8, device=experts[0].device)
+        for i, o in enumerate(off):
+            x = resident[i].detach().contiguous().view(-1).view(torch.uint8)
+            master[o:o + x.numel()] = x
+            resident[i] = None
+        pos = (PLACES * PAGE + (size + PAGE - 1) // PAGE * PAGE + SET_PAGES * SETS * PAGE + ALIGN - 1) // ALIGN * ALIGN
+        torch.cuda.empty_cache()
+        mem = torch.empty(pos + sum(x.nbytes for x in experts) + ALIGN, dtype=torch.uint8, device=master.device)
+        mem = mem[-mem.data_ptr() % ALIGN:]
+        out = []
+        for i in range(len(experts)):
+            n = experts[i].nbytes
+            out.append(mem[pos:pos + n].copy_(experts[i].view(-1).view(torch.uint8)))
+            experts[i] = None
+            pos += n
+        return mem, master, off, out
+
+    def _search(self, place, place_state, rows):
+        """Choose the places of the resident data by measurement, with an artificial input and a cache of zeros. L2 has 16 ways and 65,536 sets; which sets the lines of a 2 MiB page
+        fall into depends on its physical address. If every set got the same share of the ~110 MB that should stay in L2, 13 ways would do; at an unlucky place some sets get more
+        than 16 and lose lines on every token (up to 5 % slower)."""
+        dev = self._ctl.device
+        x0 = (torch.sin(torch.arange(2304, device=dev) * 1.7) * 0.25).to(torch.bfloat16)
+        win = [torch.zeros(3, 4096, dtype=torch.bfloat16, device=dev) for _ in range(9)]
+        clock = self._ctl[8:].view(torch.int64)
+
+        def period(warm=8, steps=48):
+            """Mean time from token to token with the first set of state buffers."""
+            h = [x0.clone(), x0.clone()]
+            p = self._sptr[0]
+            for i in range(warm + steps + 1):
+                a = [h[i & 1].data_ptr(), h[~i & 1].data_ptr()]
+                for j in range(3):
+                    a += [p[j], p[j], *(w.data_ptr() for w in win[3 * j:3 * j + 3])]
+                self._launch(self._slot, a + [p[3], p[4], p[3], p[4]], rows)
+            torch.cuda.synchronize()
+            t = clock.tolist()
+            t = [t[(self._epoch - i) & 63] for i in range(steps + 1)]
+            d = sorted(a - b for a, b in zip(t, t[1:]))
+            d = [x for x in d if x < 1.25 * d[steps // 2]]                 # without tokens interrupted by other users of the GPU
+            return sum(d) / len(d)
+
+        def ranking(places, measure, rounds):
+            """The places from fast to slow: the median of repeated measurements, the slower ones drop out from round to round."""
+            left, rest = {s: [] for s in places}, []
+            for i, keep in enumerate(rounds):
+                for s in list(left)[::-1 if i & 1 else 1]:                 # both directions: the clock drifts
+                    left[s].append(measure(s))
+                rank = sorted(left, key=lambda s: sorted(left[s])[len(left[s]) // 2])
+                rest = rank[keep:] + rest
+                left = {s: left[s] for s in rank[:keep]}
+            return rank[:keep] + rest
+
+        def weights(page):
+            place(page)
+            place_state(0, page + self._span)                              # right behind the weights for now
+            return period()
+
+        def state(page):
+            place_state(0, page)
+            return period()
+
+        top = ranking(range(PLACES), weights, (32, 16, 8, 8, 8, 1))[0]
+        place(top)
+        free = [q for q in range(PLACES + self._span + SET_PAGES * (SETS - 1) + 1) if q + SET_PAGES <= top or q >= top + self._span]
+        order = ranking(free, state, (32, 16, 8, 8, 8, 4))
+        place_state(0, order[0])
+        place_state(1, next(q for q in order if abs(q - order[0]) >= SET_PAGES))
+
+    def _launch(self, handle, ptrs, rows):
+        self._epoch = self._epoch % 65535 + 1
+        rc = _C.step(handle, ptrs, rows, self._epoch)
+        if rc:
+            raise RuntimeError(f"kernel launch failed: cudaError {rc}" if rc > 0 else f"an earlier token timed out inside the kernel (code {-rc})")
+
+    # The model owns SETS sets of state buffers at good places. Each is lent to one decode state at a time, as tensors whose life can be watched.
+    def _free(self):
+        """A set that no living state uses, preferably the last one: its lines are in L2."""
+        for i in (self._last, 1 - self._last):
+            if all(r.expired() for r in self._leases[i]):
+                return i
+        return None
+
+    def _lend(self, i):
+        x = [torch.from_dlpack(v) for v in self._sets[i]]
+        self._leases[i], self._last = [StorageWeakRef(v.untyped_storage()) for v in x], i
+        return x
+
+    def step(self, hidden, state):
+        if self._handle is None:
+            self._prepare(state[3]["c_kv"].shape[0])
+        s0, s1, s2, st = state
+        c, k, buf = st["c_kv"], st["k_rope"], st.get("_buf")               # _buf: [S0, S1, S2, latent rows, rope rows], their addresses, valid rows
+        S0, S1, S2 = s0["S"].data_ptr(), s1["S"].data_ptr(), s2["S"].data_ptr()
+        n, src = c.shape[0], [S0, S1, S2, c.data_ptr(), k.data_ptr()]
+        ours = buf is not None and buf[2] == n and buf[1] == src and n < buf[0][3].shape[0]
+        mem = i = None
+        if ours:
+            dst = src
+        else:                                                              # a state from outside: the kernel copies it while it reads it, into resident buffers if some are free ...
+            i = self._free() if n < RES_ROWS else None
+            if i is None:                                                  # ... or else into memory of its own (slower, same results)
+                mem = [x["S"] for x in (s0, s1, s2)] + [torch.empty(n + 1024 + n // 4, w, dtype=torch.bfloat16, device=c.device) for w in (512, 64)]
+            dst = self._sptr[i] if mem is None else [x.data_ptr() for x in mem]
+        out = torch.empty_like(hidden)
+        self._launch(self._handle, [hidden.data_ptr(), out.data_ptr(),
+                                    S0, dst[0], s0["cq"].data_ptr(), s0["ck"].data_ptr(), s0["cv"].data_ptr(),
+                                    S1, dst[1], s1["cq"].data_ptr(), s1["ck"].data_ptr(), s1["cv"].data_ptr(),
+                                    S2, dst[2], s2["cq"].data_ptr(), s2["ck"].data_ptr(), s2["cv"].data_ptr(),
+                                    src[3], src[4], dst[3], dst[4]], n)
+        if not ours:                                                       # tensor objects for the new memory: made while the GPU is already working
+            buf = st["_buf"] = [mem or self._lend(i), dst, n]
+            s0["S"], s1["S"], s2["S"] = buf[0][:3]
+        buf[2] = n + 1
+        st["c_kv"], st["k_rope"] = buf[0][3][: n + 1], buf[0][4][: n + 1]
+        return out, state

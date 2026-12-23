@@ -94,6 +94,7 @@ export const MODEL_NAMES: Record<string, string> = {
   "grok-4.6": "Grok 4.6",
   "grok-4.7": "Grok 4.7",
   "claude-opus-5-5": "Opus 5.5",
+  "claude-opus-5-6": "Opus 5.6",
   "claude-sonnet-5-5": "Sonnet 5.5",
   "claude-sonnet-5-6": "Sonnet 5.6",
   "claude-haiku-5-5": "Haiku 5.5",
@@ -136,6 +137,7 @@ function displayName(modelId: string): string {
 const LIVE_MODEL_IDS = new Set([
   "claude-fable-5-2",
   "claude-opus-5-5",
+  "claude-opus-5-6",
   "claude-sonnet-5-5",
   "claude-sonnet-5-6",
   "deepseek-v4.1-flash-1214",
@@ -280,6 +282,7 @@ const SHORT_NAMES: Record<string, string> = {
   "claude-opus-4-8": "Opus 4.8",
   "claude-opus-5": "Opus 5",
   "claude-opus-5-5": "Opus 5.5",
+  "claude-opus-5-6": "Opus 5.6",
   "claude-sonnet-5-5": "Sonnet 5.5",
   "claude-sonnet-5-6": "Sonnet 5.6",
   "claude-haiku-5-5": "Haiku 5.5",
