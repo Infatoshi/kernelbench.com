@@ -6,6 +6,14 @@ Numbering note: entries before 2026-07-21 say "Problem 03" for the Kimi-Linear d
 
 ---
 
+## 2026-12-24 - GPT-6.3 Astra (`persistent`, `codex` 0.180.0) full rerun on 02: 32.82x (`clean`), replaces the 2026-12-11 cell
+
+`20261223_100440_codex_gpt-6.3-astra_02_kimi_linear_decode`, tetra GPU 1, 197.9 min, ended by the model itself like the December 11 run (why the rerun: `benchmarks/cuda/DEVLOG.md` 2026-12-23). Isolated regrade 32.8186x (32.13x / 31.93x / 34.45x; 0.176 / 0.191 / 0.198 ms/tok vs 5.670 / 6.096 / 6.812 ms/tok baseline), down from 35.3317x. One cooperative launch per step.
+
+Superseding a run: the builder keeps the best run per model, so a declared rerun could only ever raise a score. `superseded_by: <run_id>` in the old run's audit YAML now drops it from the board; its audit and kernel stay in the repo. Set it only under a rule fixed before the new score is read.
+
+Regrading on a busy host: the score divides by a CPU-bound baseline, and at a load of 140 to 320 that baseline ran 7.0 to 10.3 ms/tok instead of 5.5 to 6.8, which inflated the score to between 39x and 45x. An idle GPU and a CPU-weighted systemd slice did not fix it (7 regrades discarded). The cause was other jobs on the second hardware thread of the baseline's core: a single-threaded loop took 33 ms with them and 19 ms without. Giving the regrade a core-scheduling cookie (`prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, 0, thread group)`, no root, inherited by children) brought the baseline within 3% of quiet at the first attempt. Accept a regrade on the baseline ms only, never on the score.
+
 ## 2026-12-11 - GPT-6.3 Astra (`persistent`, `codex` 0.177.3) on 02: 35.33x (`clean`)
 
 `codex` harness (native Codex CLI 0.177.3 on ChatGPT Pro OAuth, `-c 'service_tier="default"'`), `gpt-6.3-astra` at `persistent` reasoning effort, solo session on tetra GPU 1 (`20261211_191842_codex_gpt-6.3-astra_02_kimi_linear_decode`, wall 74.4 min / 4,466 s, 147,163 output / 67,181 reasoning tokens). Sequential isolated regrade on quiet GPU 1 (graded surface `c522e2010e34`): 35.3317x geomean (33.52x / 35.79x / 36.76x; 0.164 / 0.170 / 0.184 ms/tok; 6,086 / 5,888 / 5,422 tok/s vs 5.508 / 6.078 / 6.780 ms/tok baseline), jumping +50.5% over GPT-6.2 Astra (23.48x) to tie Claude Opus 5.5 (35.34x) at the top of the `clean` field behind Gemini 4 Neon (36.66x, `interesting`).

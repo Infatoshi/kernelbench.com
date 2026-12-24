@@ -143,6 +143,22 @@ def annotation_contamination(run_id: str, annotations_dir: Path) -> str | None:
     return d.get("contamination")
 
 
+def superseded_by(run_id: str, annotations_dir: Path) -> str | None:
+    """The run id that replaces this one after a declared full rerun (`superseded_by:` in the audit YAML).
+
+    The board keeps the best run per model, so without this a rerun could only ever raise a score.
+    """
+    f = annotations_dir / f"{run_id}.yaml"
+    if not f.exists():
+        return None
+    try:
+        import yaml
+        d = yaml.safe_load(f.read_text()) or {}
+    except Exception:
+        return None
+    return d.get("superseded_by")
+
+
 def _constraints(problem: str) -> dict:
     y = _HERE / "problems" / problem / "problem.yaml"
     if not y.exists():
@@ -279,6 +295,9 @@ def main() -> None:
         if annotation_verdict(rid, annotations_dir) in {"contaminated", "contamination"}:
             print(f"  EXCLUDED (manual audit verdict=contaminated): {run_dir.name}")
             continue
+        if superseded_by(rid, annotations_dir):
+            print(f"  EXCLUDED (superseded by {superseded_by(rid, annotations_dir)}): {run_dir.name}")
+            continue
         if copied_foreign_solution(run_dir):
             print(f"  EXCLUDED (copied another archive solution.py): {run_dir.name}")
             continue
@@ -348,6 +367,8 @@ def main() -> None:
                 if annotation_verdict(rid, annotations_dir) in {"contaminated", "contamination"}:
                     continue
                 if megakernel_authentic(rid, annotations_dir) is False:
+                    continue
+                if superseded_by(rid, annotations_dir):
                     continue
                 rows.append(prev)
                 preserved += 1
